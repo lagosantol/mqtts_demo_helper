@@ -1,6 +1,6 @@
 amqtt
 paho-mqtt
-cryptography
+cryptography>=44.0
 colorama
 pytest
 pytest-asyncio

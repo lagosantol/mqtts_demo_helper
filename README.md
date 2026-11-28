@@ -41,11 +41,14 @@ mqtt_demo/
   auth.py                    Certificate authentication and topic ACL
   echo.py                    Broker events and delayed echoes
   pki.py                     CA and certificate generation/validation
+  tls.py                     TLS profile selection and requirements
+  cli.py                     Shared certificate and TLS command-line options
   topics.py                  Topic mapping and authorization rules
   models.py                  Shared data models
   logging_utils.py           Categorized logging
   constants.py               Defaults
 examples/
+  create_device_certificate.py  Create a test certificate and trust its CA
   device_simulator.py        Optional MQTT test client
 tests/                       Local PKI, TLS, authorization, echo, load tests
 .vscode/
@@ -59,6 +62,7 @@ NOTICE                        Avnet and author attribution
 
 - Python 3.12 or newer
 - A free local TCP port 8883, or select a different port with `--port`
+- OpenSSL 3.5+ and cryptography 44.0+ (all TLS identities are enabled by default)
 
 Windows PowerShell:
 
@@ -118,46 +122,67 @@ pip install -r requirements.txt
 
 Start the broker first. It creates the `client-ca/` folder if it does not
 already exist. The broker can start with an empty trust folder; client
-connections will be accepted only after a trusted client CA is added.
+connections will be accepted only after a trusted client CA is added. By
+default, all three broker identities listen on the same port, `8883`; TLS SNI
+selects the RSA, ECDSA, or PQC certificate.
 
 ```powershell
 python demo_mqtt_broker.py --mode generic --client-ca client-ca
 ```
 
-The broker generates `broker-pki/broker-ca.crt`, `broker-pki/broker-ca.key`,
-`broker-pki/broker.crt`, and `broker-pki/broker.key` if absent. It displays the
-public broker CA certificate at startup so clients can verify the broker.
-Private keys remain local; do not share them.
+On first start the broker creates independent CA and server identities under
+`broker-pki/rsa/`, `broker-pki/ecdsa/`, and `broker-pki/pqc/`. Their default
+key parameters are RSA 2048, ECDSA `secp256r1`, and ML-DSA-87. Public CA
+certificates are written as `broker-pki/<profile>/broker-ca.crt`; clients use
+the CA matching their selected profile. Private keys remain local; do not
+share them.
 
-Keep this broker terminal running. In a second terminal, generate a local CA
-and test-device certificate.
-Use the example helper to create/reuse the device certificate and add its CA
-to the broker's trust folder:
-
-```powershell
-python -m examples.create_device_certificate --identity device001
-```
-
-By default, the helper stores device certificates under `device-pki/` and
-copies the public CA certificate into `client-ca/device-root-ca.pem`. The
-broker rescans that folder for each new TLS connection, so no restart is
-needed. It logs and skips files that are not valid PEM certificate(s). The CA
-private key remains under `device-pki/` and is used only to issue local
-demo/test certificates. Keep it private.
-
-Now start the optional test client from a third terminal:
+Choose the RSA key size and ECDSA curve while creating the identities:
 
 ```powershell
-python -m examples.device_simulator --identity device001 --broker localhost --mode generic
+python demo_mqtt_broker.py --client-ca client-ca --rsa-key-size 3072 --ecdsa-curve secp384r1
 ```
 
-The client uses its test certificate and trusts `broker-pki/broker-ca.crt`,
-subscribes to its C2D topic, and publishes sinusoidal telemetry every five
-seconds. The broker echoes accepted messages to the matching C2D topic after
-the configured delay.
+`--rsa-key-size` accepts `2048`, `3072`, or `4096`; `--ecdsa-curve` accepts
+`secp256r1` or `secp384r1`. Each identity's CA and server leaf use the
+corresponding algorithm. Existing key material is reused only when it matches
+the selected parameters. Use a new `--broker-pki` directory when changing an
+algorithm or key size.
 
-Use Ctrl+C in the client terminal to stop the client. Use Ctrl+C in the broker
-terminal when you are finished with the demo.
+Keep the broker running and create one device identity per TLS algorithm. Each
+command adds its public client CA to the shared broker trust folder without
+replacing the other profiles' CA:
+
+```powershell
+python -m examples.create_device_certificate --identity device-ecdsa --tls-profile ecdsa --device-pki device-pki/ecdsa --client-ca client-ca
+python -m examples.create_device_certificate --identity device-pqc --tls-profile pqc --device-pki device-pki/pqc --client-ca client-ca
+```
+
+The RSA key size and ECDSA curve can be selected with `--rsa-key-size` and
+`--ecdsa-curve` on both the certificate-creation and simulator commands.
+
+Run the three test clients in separate terminals. The simulator connects to
+`localhost:8883` and automatically sends the profile SNI
+(`rsa.broker.local`, `ecdsa.broker.local`, or `pqc.broker.local`):
+
+```powershell
+python -m examples.device_simulator --identity device-rsa --tls-profile rsa --device-pki device-pki/rsa --broker-pki broker-pki --broker localhost
+python -m examples.device_simulator --identity device-ecdsa --tls-profile ecdsa --device-pki device-pki/ecdsa --broker-pki broker-pki --broker localhost
+python -m examples.device_simulator --identity device-pqc --tls-profile pqc --device-pki device-pki/pqc --broker-pki broker-pki --broker localhost
+```
+
+RSA and ECDSA use TLS 1.2 or newer. The PQC identity uses TLS 1.3 and
+ML-DSA-87 for its CA and leaf signing keys. ML-KEM-768 key establishment
+depends on the hybrid `X25519MLKEM768` group being enabled by OpenSSL on both
+peers; this project's Python `ssl` API does not force the group's selection.
+The broker chooses a certificate by SNI, not by inspecting the client's
+signature-algorithm list. A client requesting one profile must trust that
+profile's broker CA and present a client certificate from a CA in `client-ca/`.
+
+Each client subscribes to its C2D topic and publishes sinusoidal telemetry
+every five seconds. The broker echoes accepted messages to the matching C2D
+topic after the configured delay. Use Ctrl+C in each client terminal to stop
+that client.
 
 ### Broker modes and topic access
 
@@ -189,18 +214,13 @@ logged.
 --host HOST                 Bind address (default: 0.0.0.0)
 --port PORT                 TLS listener port (default: 8883)
 --broker-pki PATH           Broker certificate directory (default: broker-pki)
+--tls-profile {all,rsa,ecdsa,pqc}  Enabled identities (default: all)
+--rsa-key-size {2048,3072,4096}    RSA CA and leaf key size (default: 2048)
+--ecdsa-curve {secp256r1,secp384r1} ECDSA CA and leaf curve (default: secp256r1)
 ```
 
-The simulator is only a test client. To test another identity, use the helper
-again. It reuses the same device CA, creates the additional device certificate,
-and refreshes the CA file in `client-ca/`:
-
-```powershell
-python -m examples.create_device_certificate --identity device002
-python -m examples.device_simulator --identity device002 --broker localhost --mode generic
-```
-
-The device CLI also supports `--port`, `--device-pki`, and `--broker-pki`.
+The device simulator also accepts `--tls-profile`, `--rsa-key-size`, and
+`--ecdsa-curve`, as well as `--port`, `--device-pki`, and `--broker-pki`.
 
 ## VS Code
 
@@ -210,12 +230,9 @@ Open **Run and Debug** and start a broker configuration first:
 - `MQTT Broker (AWS-style)`
 - `MQTT Broker (Azure-style)`
 
-Start a broker configuration first; it creates the `client-ca/` directory.
-Then run `python -m examples.create_device_certificate --identity device001`
-in a terminal and start
-`MQTT Test Client device001 (Generic)` in a separate debug session. This client
-configuration is a test helper and uses Generic topic behavior; for another
-mode, change its `--mode` argument in `.vscode/launch.json`.
+Start a broker configuration first; it creates the three broker identities
+and `client-ca/` directory. The device simulator can then use any of the
+`rsa`, `ecdsa`, or `pqc` profiles by setting its `--tls-profile` argument.
 
 Create `.venv` and install `requirements.txt` there before using Run and Debug.
 Select that `.venv` interpreter in VS Code.
@@ -223,8 +240,9 @@ Select that `.venv` interpreter in VS Code.
 ## Tests
 
 The automated tests use temporary PKI directories and localhost. They cover
-certificate generation, valid and rejected mTLS clients, per-device topic
-authorization, mode-specific echoes, and ten simultaneous test devices.
+certificate generation, RSA/ECDSA/PQC SNI certificate selection on the same
+listener, valid and rejected mTLS clients, per-device topic authorization,
+mode-specific echoes, and ten simultaneous test devices.
 
 ```powershell
 pytest -v

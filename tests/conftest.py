@@ -19,7 +19,8 @@ import pytest
 import pytest_asyncio
 
 from mqtt_demo.broker import BrokerApplication
-from mqtt_demo.pki import CertificateFiles, ensure_device_certificate
+from mqtt_demo.device import ProfileMQTTClient
+from mqtt_demo.pki import CertificateFiles, ensure_broker_pki_set, ensure_device_certificate
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,7 @@ def temporary_pki(tmp_path_factory: pytest.TempPathFactory) -> TestPKI:
     }
     rogue_files = ensure_device_certificate(root / "rogue-device-pki", "rogue001")
     broker_pki = root / "broker-pki"
-    from mqtt_demo.pki import ensure_broker_pki
-
-    ensure_broker_pki(broker_pki)
+    ensure_broker_pki_set(broker_pki)
     return TestPKI(
         root=root,
         client_ca=device_files["device001"].ca_certificate,
@@ -69,6 +68,10 @@ async def broker_factory(temporary_pki: TestPKI):
         mode: str = "generic",
         echo_delay: float = 0.1,
         client_ca: Path | None = None,
+        pki_dir: Path | None = None,
+        rsa_key_size: int = 2048,
+        ec_curve: str = "secp256r1",
+        tls_profile: str | None = None,
     ) -> tuple[BrokerApplication, int]:
         port = _free_local_port()
         application = BrokerApplication(
@@ -77,7 +80,10 @@ async def broker_factory(temporary_pki: TestPKI):
             echo_delay=echo_delay,
             host="127.0.0.1",
             port=port,
-            pki_dir=temporary_pki.broker_pki,
+            pki_dir=pki_dir or temporary_pki.broker_pki,
+            rsa_key_size=rsa_key_size,
+            ec_curve=ec_curve,
+            tls_profile=tls_profile,
         )
         await application.start()
         applications.append(application)
@@ -99,11 +105,13 @@ class MQTTTestClient:
         files: CertificateFiles | None,
         broker_ca: Path,
         client_id: str | None = None,
+        tls_server_name: str = "localhost",
     ) -> None:
         self.messages: queue.Queue[tuple[str, bytes]] = queue.Queue()
         self.connected = threading.Event()
         self.connect_failure: str | None = None
-        self.client = mqtt.Client(
+        self.client = ProfileMQTTClient(
+            tls_server_name,
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=client_id or identity,
             protocol=mqtt.MQTTv311,
@@ -180,14 +188,17 @@ def mqtt_client_factory(temporary_pki: TestPKI):
         port: int,
         files: CertificateFiles | None = None,
         client_id: str | None = None,
+        broker_ca: Path | None = None,
+        tls_server_name: str = "localhost",
     ) -> MQTTTestClient:
         selected_files = files or temporary_pki.device_files[identity]
         client = MQTTTestClient(
             identity,
             port,
             selected_files,
-            temporary_pki.broker_pki / "broker-ca.crt",
+            broker_ca or temporary_pki.broker_pki / "rsa" / "broker-ca.crt",
             client_id=client_id,
+            tls_server_name=tls_server_name,
         )
         clients.append(client)
         return client

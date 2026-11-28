@@ -9,6 +9,7 @@ from pathlib import Path
 from mqtt_demo.broker import BrokerApplication
 from mqtt_demo.constants import BROKER_PORT, DEFAULT_ECHO_DELAY_SECONDS, MODES
 from mqtt_demo.logging_utils import configure_logging
+from mqtt_demo.pki import EC_CURVES, RSA_KEY_SIZES
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,6 +25,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=BROKER_PORT)
     parser.add_argument("--broker-pki", type=Path, default=Path("broker-pki"))
+    parser.add_argument(
+        "--tls-profile",
+        choices=("all", "rsa", "ecdsa", "pqc"),
+        default="all",
+        help="Enabled broker identity or all three (default)",
+    )
+    parser.add_argument("--rsa-key-size", type=int, choices=RSA_KEY_SIZES, default=2048)
+    parser.add_argument("--ecdsa-curve", choices=tuple(EC_CURVES), default="secp256r1")
     return parser.parse_args()
 
 
@@ -49,6 +58,9 @@ def main() -> None:
                     host=args.host,
                     port=args.port,
                     pki_dir=args.broker_pki,
+                    rsa_key_size=args.rsa_key_size,
+                    ec_curve=args.ecdsa_curve,
+                    tls_profile=None if args.tls_profile == "all" else args.tls_profile,
                 )
             )
         )

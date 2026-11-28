@@ -7,10 +7,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import ssl
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from socket import socket
 from typing import Any
 
 import paho.mqtt.client as mqtt
@@ -18,10 +20,39 @@ import paho.mqtt.client as mqtt
 from mqtt_demo.constants import DEVICE_PKI_DIR, TELEMETRY_INTERVAL_SECONDS, TELEMETRY_PERIOD_SECONDS
 from mqtt_demo.logging_utils import log_category
 from mqtt_demo.models import Mode
-from mqtt_demo.pki import CertificateFiles, certificate_subject, create_client_ssl_context, ensure_device_certificate, load_certificate
+from mqtt_demo.pki import (
+    CAKeyOptions,
+    CertificateFiles,
+    certificate_subject,
+    create_client_ssl_context,
+    ensure_device_certificate,
+    load_certificate,
+)
+from mqtt_demo.tls import TLSProfile, validate_tls_profile
 from mqtt_demo.topics import topics_for, validate_identity
 
 LOGGER = logging.getLogger(__name__)
+
+
+class ProfileMQTTClient(mqtt.Client):
+    """Paho client that connects to one address while sending profile-specific SNI."""
+
+    def __init__(self, tls_server_name: str, *args: Any, **kwargs: Any) -> None:
+        self.tls_server_name = tls_server_name
+        super().__init__(*args, **kwargs)
+
+    def _ssl_wrap_socket(self, tcp_sock: socket) -> ssl.SSLSocket:
+        context = self._ssl_context
+        if context is None:
+            raise RuntimeError("TLS context has not been configured")
+        ssl_sock = context.wrap_socket(
+            tcp_sock,
+            server_hostname=self.tls_server_name,
+            do_handshake_on_connect=False,
+        )
+        ssl_sock.settimeout(self._keepalive)
+        ssl_sock.do_handshake()
+        return ssl_sock
 
 
 class DeviceSimulator:
@@ -37,13 +68,21 @@ class DeviceSimulator:
         broker_pki_dir: Path = Path("broker-pki"),
         telemetry_interval: float = TELEMETRY_INTERVAL_SECONDS,
         telemetry_period: float = TELEMETRY_PERIOD_SECONDS,
+        tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
+        rsa_key_size: int = 2048,
+        ec_curve: str = "secp256r1",
     ) -> None:
         self.identity = validate_identity(identity)
         self.broker = broker
         self.mode = Mode(mode)
         self.port = port
         self.pki_dir = pki_dir
-        self.broker_ca = broker_pki_dir / "broker-ca.crt"
+        self.tls_profile = validate_tls_profile(tls_profile)
+        self.broker_ca = broker_pki_dir / self.tls_profile.value / "broker-ca.crt"
+        if not self.broker_ca.is_file():
+            self.broker_ca = broker_pki_dir / "broker-ca.crt"
+        self.rsa_key_size = rsa_key_size
+        self.ec_curve = ec_curve
         self.telemetry_interval = telemetry_interval
         self.telemetry_period = telemetry_period
         if self.telemetry_interval <= 0 or self.telemetry_period <= 0:
@@ -57,7 +96,22 @@ class DeviceSimulator:
 
     def prepare(self) -> None:
         """Create or reuse local device credentials and require broker CA trust."""
-        self.files = ensure_device_certificate(self.pki_dir, self.identity)
+        ca_options = {
+            TLSProfile.RSA: CAKeyOptions(algorithm="rsa", rsa_key_size=self.rsa_key_size),
+            TLSProfile.ECDSA: CAKeyOptions(algorithm="ecdsa", ec_curve=self.ec_curve),
+            TLSProfile.PQC: CAKeyOptions(algorithm="ml-dsa-87"),
+        }[self.tls_profile]
+        leaf_key_algorithm = (
+            "ml-dsa-87" if self.tls_profile is TLSProfile.PQC else self.tls_profile.value
+        )
+        self.files = ensure_device_certificate(
+            self.pki_dir,
+            self.identity,
+            ca_options,
+            leaf_key_algorithm,
+            leaf_rsa_key_size=self.rsa_key_size,
+            leaf_ec_curve=self.ec_curve,
+        )
         if not self.broker_ca.is_file():
             raise FileNotFoundError(
                 f"Broker CA certificate not found: {self.broker_ca}. "
@@ -72,6 +126,7 @@ class DeviceSimulator:
         return (
             f"Identity: {self.identity}\n"
             f"Mode: {self.mode.value}\n"
+            f"TLS Profile: {self.tls_profile.value}\n"
             f"Broker Hostname: {self.broker}\n"
             f"Broker Port: {self.port}\n\n"
             f"Certificate Subject: {certificate_subject(certificate)}\n"
@@ -122,13 +177,16 @@ class DeviceSimulator:
     def _make_client(self) -> mqtt.Client:
         self.prepare()
         assert self.files is not None
-        client = mqtt.Client(
+        client = ProfileMQTTClient(
+            f"{self.tls_profile.value}.broker.local",
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.identity,
             protocol=mqtt.MQTTv311,
             reconnect_on_failure=True,
         )
-        client.tls_set_context(create_client_ssl_context(self.files, self.broker_ca))
+        client.tls_set_context(
+            create_client_ssl_context(self.files, self.broker_ca, self.tls_profile)
+        )
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message

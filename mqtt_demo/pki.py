@@ -11,18 +11,81 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from mqtt_demo.logging_utils import log_category
 from mqtt_demo.models import CertificateIdentity
+from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, configure_tls_context
 from mqtt_demo.topics import validate_identity
 
 LOGGER = logging.getLogger(__name__)
+
+CAKey = rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey | mldsa.MLDSA87PrivateKey
+LeafKey = CAKey
+LeafKeyAlgorithm = Literal["rsa", "ecdsa", "ml-dsa-87"]
+RSA_KEY_SIZES = (2048, 3072, 4096)
+EC_CURVES = {"secp256r1": ec.SECP256R1, "secp384r1": ec.SECP384R1}
+
+
+@dataclass(frozen=True)
+class CAKeyOptions:
+    """Optional CA key selection; unspecified values retain existing keys."""
+
+    algorithm: str | None = None
+    rsa_key_size: int | None = None
+    ec_curve: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.algorithm not in (None, "rsa", "ecdsa", "ml-dsa-87"):
+            raise ValueError("CA key algorithm must be rsa, ecdsa, or ml-dsa-87")
+        if self.rsa_key_size is not None and self.rsa_key_size not in RSA_KEY_SIZES:
+            raise ValueError("CA RSA key size must be 2048, 3072, or 4096")
+        if self.ec_curve is not None and self.ec_curve not in EC_CURVES:
+            raise ValueError("CA elliptic curve must be secp256r1 or secp384r1")
+        if self.rsa_key_size is not None and self.ec_curve is not None:
+            raise ValueError("Choose either an RSA key size or an elliptic curve, not both")
+        if (self.algorithm == "rsa" and self.ec_curve is not None) or (
+            self.algorithm == "ecdsa" and self.rsa_key_size is not None
+        ):
+            raise ValueError("CA key size or curve is incompatible with the selected algorithm")
+        if self.algorithm == "ml-dsa-87" and (self.rsa_key_size is not None or self.ec_curve is not None):
+            raise ValueError("ML-DSA-87 does not accept an RSA key size or elliptic curve")
+
+    @property
+    def selected_algorithm(self) -> str | None:
+        if self.algorithm is not None:
+            return self.algorithm
+        if self.rsa_key_size is not None:
+            return "rsa"
+        if self.ec_curve is not None:
+            return "ecdsa"
+        return None
+
+    def create_key(self) -> CAKey:
+        if self.selected_algorithm == "ml-dsa-87":
+            return mldsa.MLDSA87PrivateKey.generate()
+        if self.selected_algorithm == "ecdsa":
+            return ec.generate_private_key(EC_CURVES[self.ec_curve or "secp256r1"]())
+        return rsa.generate_private_key(public_exponent=65537, key_size=self.rsa_key_size or 4096)
+
+    def validate_existing(self, key: CAKey) -> None:
+        if self.selected_algorithm == "rsa" and not isinstance(key, rsa.RSAPrivateKey):
+            raise ValueError("Existing CA key is not RSA; use a different PKI directory")
+        if self.selected_algorithm == "ecdsa" and not isinstance(key, ec.EllipticCurvePrivateKey):
+            raise ValueError("Existing CA key is not ECDSA; use a different PKI directory")
+        if self.selected_algorithm == "ml-dsa-87" and not isinstance(key, mldsa.MLDSA87PrivateKey):
+            raise ValueError("Existing CA key is not ML-DSA-87; use a different PKI directory")
+        if self.rsa_key_size is not None and isinstance(key, rsa.RSAPrivateKey) and key.key_size != self.rsa_key_size:
+            raise ValueError("Existing CA RSA key size does not match the requested size; use a different PKI directory")
+        if self.ec_curve is not None and isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name != self.ec_curve:
+            raise ValueError("Existing CA curve does not match the requested curve; use a different PKI directory")
 
 
 @dataclass(frozen=True)
@@ -68,12 +131,17 @@ class ClientCAStore:
                 )
         return tuple(certificates)
 
-    def create_server_ssl_context(self, certificate: Path, key: Path) -> ssl.SSLContext:
+    def create_server_ssl_context(
+        self,
+        certificate: Path,
+        key: Path,
+        tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
+    ) -> ssl.SSLContext:
         """Build a fresh mTLS context using the certificates currently on disk."""
         with self._lock:
             certificates = self.scan()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            configure_tls_context(context, tls_profile)
             context.verify_mode = ssl.CERT_REQUIRED
             context.load_cert_chain(str(certificate), str(key))
             if certificates:
@@ -92,11 +160,16 @@ def _name(common_name: str) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
 
 
-def _write_private_key(path: Path, key: rsa.RSAPrivateKey) -> None:
+def _write_private_key(path: Path, key: LeafKey) -> None:
+    private_format = (
+        serialization.PrivateFormat.PKCS8
+        if isinstance(key, mldsa.MLDSA87PrivateKey)
+        else serialization.PrivateFormat.TraditionalOpenSSL
+    )
     path.write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
-            serialization.PrivateFormat.TraditionalOpenSSL,
+            private_format,
             serialization.NoEncryption(),
         )
     )
@@ -110,24 +183,29 @@ def _new_rsa_key(bits: int) -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=bits)
 
 
-def _validate_key_pair(certificate: x509.Certificate, key: rsa.RSAPrivateKey, path: Path) -> None:
+def _validate_key_pair(certificate: x509.Certificate, key: LeafKey, path: Path) -> None:
     certificate_key = certificate.public_key()
-    if not isinstance(certificate_key, rsa.RSAPublicKey):
-        raise ValueError(f"Certificate at {path} does not contain an RSA public key")
-    if certificate_key.public_numbers() != key.public_key().public_numbers():
+    if certificate_key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    ) != key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    ):
         raise ValueError(f"Private key does not match certificate at {path}")
 
 
-def _create_ca(directory: Path, common_name: str) -> tuple[Path, Path, x509.Certificate, rsa.RSAPrivateKey]:
+def _create_ca(
+    directory: Path, common_name: str, options: CAKeyOptions
+) -> tuple[Path, Path, x509.Certificate, CAKey]:
     directory.mkdir(parents=True, exist_ok=True)
     certificate_path = directory / f"{'broker' if 'Broker' in common_name else 'device'}-ca.crt"
     key_path = directory / f"{'broker' if 'Broker' in common_name else 'device'}-ca.key"
     if certificate_path.exists() and key_path.exists():
         certificate = x509.load_pem_x509_certificate(certificate_path.read_bytes())
         key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-        if not isinstance(key, rsa.RSAPrivateKey):
-            raise ValueError(f"CA key at {key_path} is not RSA")
+        if not isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey, mldsa.MLDSA87PrivateKey)):
+            raise ValueError(f"CA key at {key_path} is not RSA, ECDSA, or ML-DSA-87")
         _validate_key_pair(certificate, key, certificate_path)
+        options.validate_existing(key)
         if certificate.subject != _name(common_name) or certificate.issuer != certificate.subject:
             raise ValueError(f"CA certificate at {certificate_path} has an unexpected subject or issuer")
         try:
@@ -139,9 +217,9 @@ def _create_ca(directory: Path, common_name: str) -> tuple[Path, Path, x509.Cert
     if certificate_path.exists() != key_path.exists():
         raise FileNotFoundError(f"Incomplete CA files in {directory}; remove or restore both CA files")
 
-    key = _new_rsa_key(4096)
+    key = options.create_key()
     now = datetime.now(timezone.utc)
-    certificate = (
+    certificate_builder = (
         x509.CertificateBuilder()
         .subject_name(_name(common_name))
         .issuer_name(_name(common_name))
@@ -165,8 +243,9 @@ def _create_ca(directory: Path, common_name: str) -> tuple[Path, Path, x509.Cert
             ),
             critical=True,
         )
-        .sign(key, hashes.SHA256())
     )
+    signature_hash = None if isinstance(key, mldsa.MLDSA87PrivateKey) else hashes.SHA256()
+    certificate = certificate_builder.sign(key, signature_hash)
     _write_private_key(key_path, key)
     certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
     return certificate_path, key_path, certificate, key
@@ -177,22 +256,57 @@ def _create_leaf(
     key_path: Path,
     identity: str,
     ca_certificate: x509.Certificate,
-    ca_key: rsa.RSAPrivateKey,
+    ca_key: CAKey,
     server: bool,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
+    key_algorithm: LeafKeyAlgorithm,
+    rsa_key_size: int = 2048,
+    ec_curve: str = "secp256r1",
+    server_name: str | None = None,
+) -> tuple[x509.Certificate, LeafKey]:
     if certificate_path.exists() and key_path.exists():
         certificate = x509.load_pem_x509_certificate(certificate_path.read_bytes())
         key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-        if not isinstance(key, rsa.RSAPrivateKey):
-            raise ValueError(f"Certificate key at {key_path} is not RSA")
+        expected_key_type = {
+            "rsa": rsa.RSAPrivateKey,
+            "ecdsa": ec.EllipticCurvePrivateKey,
+            "ml-dsa-87": mldsa.MLDSA87PrivateKey,
+        }[key_algorithm]
+        if not isinstance(key, expected_key_type):
+            raise ValueError(
+                f"Certificate key at {key_path} is not {key_algorithm}; use a different PKI directory"
+            )
+        if key_algorithm == "rsa" and isinstance(key, rsa.RSAPrivateKey) and key.key_size != rsa_key_size:
+            raise ValueError(f"Certificate key at {key_path} does not match RSA size {rsa_key_size}")
+        if key_algorithm == "ecdsa" and isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name != ec_curve:
+            raise ValueError(f"Certificate key at {key_path} does not match curve {ec_curve}")
         _validate_key_pair(certificate, key, certificate_path)
         if certificate.subject != _name(identity) or certificate.issuer != ca_certificate.subject:
             raise ValueError(f"Certificate at {certificate_path} has an unexpected subject or issuer")
+        if server and server_name is not None:
+            try:
+                dns_names = certificate.extensions.get_extension_for_class(
+                    x509.SubjectAlternativeName
+                ).value.get_values_for_type(x509.DNSName)
+            except x509.ExtensionNotFound as exc:
+                raise ValueError(
+                    f"Certificate at {certificate_path} has no DNS subject alternative names"
+                ) from exc
+            if server_name not in dns_names:
+                raise ValueError(
+                    f"Certificate at {certificate_path} does not cover SNI name {server_name}; "
+                    "use a new PKI directory"
+                )
         return certificate, key
     if certificate_path.exists() != key_path.exists():
         raise FileNotFoundError(f"Incomplete certificate/key pair: {certificate_path} and {key_path}")
 
-    key = _new_rsa_key(2048)
+    key: LeafKey
+    if key_algorithm == "rsa":
+        key = _new_rsa_key(rsa_key_size)
+    elif key_algorithm == "ecdsa":
+        key = ec.generate_private_key(EC_CURVES[ec_curve]())
+    else:
+        key = mldsa.MLDSA87PrivateKey.generate()
     now = datetime.now(timezone.utc)
     builder = (
         x509.CertificateBuilder()
@@ -211,7 +325,7 @@ def _create_leaf(
             x509.KeyUsage(
                 digital_signature=True,
                 content_commitment=False,
-                key_encipherment=True,
+                key_encipherment=key_algorithm == "rsa",
                 data_encipherment=False,
                 key_agreement=False,
                 key_cert_sign=False,
@@ -229,34 +343,115 @@ def _create_leaf(
         )
     )
     if server:
+        dns_names = [x509.DNSName("localhost")]
+        if server_name is not None:
+            dns_names.append(x509.DNSName(server_name))
         builder = builder.add_extension(
             x509.SubjectAlternativeName(
-                [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+                [*dns_names, x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
             ),
             critical=False,
         )
-    certificate = builder.sign(ca_key, hashes.SHA256())
+    signature_hash = None if isinstance(ca_key, mldsa.MLDSA87PrivateKey) else hashes.SHA256()
+    certificate = builder.sign(ca_key, signature_hash)
     _write_private_key(key_path, key)
     certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
     return certificate, key
 
 
-def ensure_broker_pki(directory: Path) -> CertificateFiles:
+def ensure_broker_pki(
+    directory: Path,
+    ca_key_options: CAKeyOptions | None = None,
+    leaf_key_algorithm: LeafKeyAlgorithm = "rsa",
+    *,
+    leaf_rsa_key_size: int = 2048,
+    leaf_ec_curve: str = "secp256r1",
+    server_name: str | None = None,
+) -> CertificateFiles:
     """Create or reuse the broker CA and localhost server certificate."""
-    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(directory, "Demo MQTT Broker Root CA")
+    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
+        directory, "Demo MQTT Broker Root CA", ca_key_options or CAKeyOptions()
+    )
     cert_path = directory / "broker.crt"
     key_path = directory / "broker.key"
-    _create_leaf(cert_path, key_path, "localhost", ca_certificate, ca_key, server=True)
+    _create_leaf(
+        cert_path,
+        key_path,
+        "localhost",
+        ca_certificate,
+        ca_key,
+        server=True,
+        key_algorithm=leaf_key_algorithm,
+        rsa_key_size=leaf_rsa_key_size,
+        ec_curve=leaf_ec_curve,
+        server_name=server_name,
+    )
     return CertificateFiles(ca_cert_path, ca_key_path, cert_path, key_path)
 
 
-def ensure_device_certificate(directory: Path, identity: str) -> CertificateFiles:
+def ensure_broker_pki_set(
+    directory: Path,
+    rsa_key_size: int = 2048,
+    ec_curve: str = "secp256r1",
+    profiles: tuple[TLSProfile, ...] = (TLSProfile.RSA, TLSProfile.ECDSA, TLSProfile.PQC),
+) -> dict[TLSProfile, CertificateFiles]:
+    """Create one broker CA and matching server identity for each TLS profile."""
+    if rsa_key_size not in RSA_KEY_SIZES:
+        raise ValueError(f"RSA key size must be one of {RSA_KEY_SIZES}")
+    if ec_curve not in EC_CURVES:
+        raise ValueError(f"ECDSA curve must be one of {tuple(EC_CURVES)}")
+
+    identities: dict[TLSProfile, CertificateFiles] = {}
+    for profile in profiles:
+        if profile is TLSProfile.RSA:
+            options = CAKeyOptions(algorithm="rsa", rsa_key_size=rsa_key_size)
+            algorithm: LeafKeyAlgorithm = "rsa"
+        elif profile is TLSProfile.ECDSA:
+            options = CAKeyOptions(algorithm="ecdsa", ec_curve=ec_curve)
+            algorithm = "ecdsa"
+        elif profile is TLSProfile.PQC:
+            options = CAKeyOptions(algorithm="ml-dsa-87")
+            algorithm = "ml-dsa-87"
+        else:
+            raise ValueError(f"Unsupported broker TLS profile: {profile}")
+        identities[profile] = ensure_broker_pki(
+            directory / profile.value,
+            options,
+            algorithm,
+            leaf_rsa_key_size=rsa_key_size,
+            leaf_ec_curve=ec_curve,
+            server_name=BROKER_SNI_NAMES[profile],
+        )
+    return identities
+
+
+def ensure_device_certificate(
+    directory: Path,
+    identity: str,
+    ca_key_options: CAKeyOptions | None = None,
+    leaf_key_algorithm: LeafKeyAlgorithm = "rsa",
+    *,
+    leaf_rsa_key_size: int = 2048,
+    leaf_ec_curve: str = "secp256r1",
+) -> CertificateFiles:
     """Create or reuse the device CA and the requested device certificate."""
     validate_identity(identity)
-    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(directory, "Demo MQTT Device Root CA")
+    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
+        directory, "Demo MQTT Device Root CA", ca_key_options or CAKeyOptions()
+    )
     cert_path = directory / f"{identity}.crt"
     key_path = directory / f"{identity}.key"
-    _create_leaf(cert_path, key_path, identity, ca_certificate, ca_key, server=False)
+    _create_leaf(
+        cert_path,
+        key_path,
+        identity,
+        ca_certificate,
+        ca_key,
+        server=False,
+        key_algorithm=leaf_key_algorithm,
+        rsa_key_size=leaf_rsa_key_size,
+        ec_curve=leaf_ec_curve,
+    )
     return CertificateFiles(ca_cert_path, ca_key_path, cert_path, key_path)
 
 
@@ -312,22 +507,37 @@ def verify_certificate_chain(certificate_path: Path, ca_path: Path) -> bool:
     if certificate.not_valid_before_utc > now or certificate.not_valid_after_utc < now:
         return False
     try:
-        ca.public_key().verify(
-            certificate.signature,
-            certificate.tbs_certificate_bytes,
-            padding.PKCS1v15(),
-            certificate.signature_hash_algorithm,
-        )
-    except (ValueError, TypeError):
+        public_key = ca.public_key()
+        if isinstance(public_key, mldsa.MLDSA87PublicKey):
+            public_key.verify(certificate.signature, certificate.tbs_certificate_bytes)
+            return True
+        algorithm = certificate.signature_hash_algorithm
+        if algorithm is None:
+            return False
+        if isinstance(public_key, rsa.RSAPublicKey):
+            public_key.verify(
+                certificate.signature, certificate.tbs_certificate_bytes, padding.PKCS1v15(), algorithm
+            )
+        elif isinstance(public_key, ec.EllipticCurvePublicKey):
+            public_key.verify(
+                certificate.signature, certificate.tbs_certificate_bytes, ec.ECDSA(algorithm)
+            )
+        else:
+            return False
+    except (InvalidSignature, ValueError, TypeError):
         return False
     return True
 
 
-def create_client_ssl_context(files: CertificateFiles, broker_ca: Path) -> ssl.SSLContext:
+def create_client_ssl_context(
+    files: CertificateFiles,
+    broker_ca: Path,
+    tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
+) -> ssl.SSLContext:
     """Create a TLS client context trusting the broker CA and presenting device credentials."""
     if not broker_ca.is_file():
         raise FileNotFoundError(f"Broker CA certificate not found: {broker_ca}")
     context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(broker_ca))
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    configure_tls_context(context, tls_profile)
     context.load_cert_chain(str(files.certificate), str(files.key))
     return context

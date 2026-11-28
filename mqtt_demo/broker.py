@@ -23,9 +23,10 @@ from mqtt_demo.pki import (
     CertificateFiles,
     ClientCAStore,
     certificate_subject,
-    ensure_broker_pki,
+    ensure_broker_pki_set,
     load_certificate,
 )
+from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, validate_tls_profile
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,13 +34,54 @@ LOGGER = logging.getLogger(__name__)
 class DemoBroker(Broker):
     """AMQTT broker with AWS shadow topic compatibility and delayed echoes."""
 
-    def __init__(self, config: dict[str, Any], client_ca_store: ClientCAStore) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        client_ca_store: ClientCAStore,
+        certificate_files: dict[TLSProfile, CertificateFiles],
+    ) -> None:
         self.client_ca_store = client_ca_store
+        self.certificate_files = certificate_files
         super().__init__(config)
 
     def _create_ssl_context(self, listener: ListenerConfig) -> ssl.SSLContext:
-        """Create a required-client-certificate context from the current CA store."""
-        return self.client_ca_store.create_server_ssl_context(listener["certfile"], listener["keyfile"])
+        """Create the fallback context and select other identities by TLS SNI."""
+        fallback_profile = next(iter(self.certificate_files))
+        fallback = self.certificate_files[fallback_profile]
+        context = self.client_ca_store.create_server_ssl_context(
+            fallback.certificate,
+            fallback.key,
+            fallback_profile,
+        )
+
+        def select_certificate(
+            tls_socket: ssl.SSLSocket,
+            server_name: str | None,
+            initial_context: ssl.SSLContext,
+        ) -> int | None:
+            del initial_context
+            if server_name is None or server_name.casefold() == "localhost":
+                return None
+            profile = next(
+                (
+                    candidate
+                    for candidate in self.certificate_files
+                    if BROKER_SNI_NAMES[candidate].casefold() == server_name.casefold()
+                ),
+                None,
+            )
+            if profile is None:
+                return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+            files = self.certificate_files[profile]
+            tls_socket.context = self.client_ca_store.create_server_ssl_context(
+                files.certificate,
+                files.key,
+                profile,
+            )
+            return None
+
+        context.sni_callback = select_certificate
+        return context
 
     async def _create_server_instance(
         self,
@@ -71,10 +113,7 @@ class DemoBroker(Broker):
             peer = writer.get_extra_info("peername")
             ip_address = peer[0] if isinstance(peer, tuple) and peer else "unknown"
             try:
-                context = self.client_ca_store.create_server_ssl_context(
-                    listener["certfile"],
-                    listener["keyfile"],
-                )
+                context = self._create_ssl_context(listener)
                 loop = asyncio.get_running_loop()
                 transport = await loop.start_tls(
                     writer.transport,
@@ -166,6 +205,9 @@ class BrokerApplication:
         host: str = BROKER_HOST,
         port: int = BROKER_PORT,
         pki_dir: Path = BROKER_PKI_DIR,
+        rsa_key_size: int = 2048,
+        ec_curve: str = "secp256r1",
+        tls_profile: TLSProfile | str | None = None,
     ) -> None:
         if echo_delay < 0:
             raise ValueError("Echo delay must be zero or greater")
@@ -175,7 +217,16 @@ class BrokerApplication:
         self.host = host
         self.port = port
         self.pki_dir = pki_dir
+        self.rsa_key_size = rsa_key_size
+        self.ec_curve = ec_curve
+        if tls_profile is None:
+            self.enabled_profiles = (TLSProfile.RSA, TLSProfile.ECDSA, TLSProfile.PQC)
+        else:
+            self.enabled_profiles = (validate_tls_profile(tls_profile),)
+        if TLSProfile.PQC in self.enabled_profiles:
+            validate_tls_profile(TLSProfile.PQC)
         self.certificate_files: CertificateFiles | None = None
+        self.certificate_files_by_profile: dict[TLSProfile, CertificateFiles] = {}
         self.broker: DemoBroker | None = None
 
     def prepare(self) -> None:
@@ -183,17 +234,32 @@ class BrokerApplication:
         if not self.client_ca.exists():
             self.client_ca.mkdir(parents=True, exist_ok=True)
         ClientCAStore(self.client_ca).scan()
-        self.certificate_files = ensure_broker_pki(self.pki_dir)
+        self.certificate_files_by_profile = ensure_broker_pki_set(
+            self.pki_dir,
+            self.rsa_key_size,
+            self.ec_curve,
+            self.enabled_profiles,
+        )
+        self.certificate_files = self.certificate_files_by_profile[self.enabled_profiles[0]]
 
     def startup_information(self) -> str:
         """Return operator-facing broker configuration and broker CA PEM."""
         if self.certificate_files is None:
             raise RuntimeError("Broker PKI has not been prepared")
-        broker_ca = load_certificate(self.certificate_files.ca_certificate)
-        broker_certificate = load_certificate(self.certificate_files.certificate)
         client_ca_subjects = ClientCAStore(self.client_ca).subjects()
-        ca_pem = self.certificate_files.ca_certificate.read_text(encoding="ascii")
         client_ca_display = "\n".join(client_ca_subjects) or "No valid client CA certificates currently loaded"
+        identities = []
+        for profile in self.enabled_profiles:
+            files = self.certificate_files_by_profile[profile]
+            broker_ca = load_certificate(files.ca_certificate)
+            broker_certificate = load_certificate(files.certificate)
+            identities.append(
+                f"{profile.value.upper()} identity on {self.host}:{self.port} "
+                f"(SNI: {BROKER_SNI_NAMES[profile]})\n"
+                f"  CA Subject: {certificate_subject(broker_ca)}\n"
+                f"  Certificate Subject: {certificate_subject(broker_certificate)}\n"
+                f"  Public CA: {files.ca_certificate}"
+            )
         return (
             "==================================================\n"
             "Demo MQTT Broker\n"
@@ -201,26 +267,28 @@ class BrokerApplication:
             f"Mode: {self.mode.value}\n"
             f"Port: {self.port}\n"
             f"Echo Delay: {self.echo_delay:g} seconds\n\n"
-            f"Broker CA Subject: {certificate_subject(broker_ca)}\n"
-            f"Broker Certificate Subject: {certificate_subject(broker_certificate)}\n"
+            "Broker TLS identities (selected by SNI):\n"
+            + "\n".join(identities)
+            + "\n\n"
             f"Client CA Subject(s):\n{client_ca_display}\n\n"
-            "Mutual TLS Enabled: Yes\n\n"
-            "Broker CA PEM (copy this certificate to clients):\n"
-            f"{ca_pem}"
+            "Mutual TLS Enabled: Yes"
         )
 
     async def start(self) -> None:
         """Start listening on the configured TLS port."""
         self.prepare()
-        assert self.certificate_files is not None
+        if not self.certificate_files_by_profile:
+            raise RuntimeError("Broker identities have not been prepared")
+        default_profile = self.enabled_profiles[0]
+        default_files = self.certificate_files_by_profile[default_profile]
         config: dict[str, Any] = {
             "listeners": {
                 "default": {
                     "type": "tcp",
                     "bind": f"{self.host}:{self.port}",
                     "ssl": True,
-                    "certfile": str(self.certificate_files.certificate),
-                    "keyfile": str(self.certificate_files.key),
+                    "certfile": str(default_files.certificate),
+                    "keyfile": str(default_files.key),
                 }
             },
             "plugins": {
@@ -232,7 +300,11 @@ class BrokerApplication:
                 },
             },
         }
-        self.broker = DemoBroker(config, ClientCAStore(self.client_ca))
+        self.broker = DemoBroker(
+            config,
+            ClientCAStore(self.client_ca),
+            self.certificate_files_by_profile,
+        )
         await self.broker.start()
         log_category(LOGGER, "INFO", "Broker listening on %s:%s", self.host, self.port)
 
