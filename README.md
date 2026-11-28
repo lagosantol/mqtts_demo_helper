@@ -154,6 +154,7 @@ command adds its public client CA to the shared broker trust folder without
 replacing the other profiles' CA:
 
 ```powershell
+python -m examples.create_device_certificate --identity device-rsa --tls-profile rsa --device-pki device-pki/rsa --client-ca client-ca
 python -m examples.create_device_certificate --identity device-ecdsa --tls-profile ecdsa --device-pki device-pki/ecdsa --client-ca client-ca
 python -m examples.create_device_certificate --identity device-pqc --tls-profile pqc --device-pki device-pki/pqc --client-ca client-ca
 ```
