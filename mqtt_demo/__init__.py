@@ -6,4 +6,4 @@ from mqtt_demo.openssl_config import configure_openssl
 
 TLS_POLICY = configure_openssl()
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"

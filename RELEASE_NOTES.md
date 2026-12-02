@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.1.1
+
+### Fixed
+
+- Limit the OpenSSL TLS policy to the test steps in GitHub Actions, so
+  dependency installation can connect to PyPI using the runner's default TLS
+  settings while the classical and PQC tests retain their respective policies.
+
 ## 1.1.0
 
 ### Added
