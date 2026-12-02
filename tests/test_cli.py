@@ -106,10 +106,11 @@ def test_device_certificate_cli_creates_matching_ca_and_leaf(
     ).read_bytes() == (device_pki / "device-ca.crt").read_bytes()
 
 
-def test_broker_cli_creates_all_three_identities_by_default(tmp_path, monkeypatch):
+def test_broker_cli_defaults_to_rsa_identity_and_port(tmp_path, monkeypatch):
     import demo_mqtt_broker
 
     pki = tmp_path / "broker"
+    captured = {}
     monkeypatch.setattr(
         sys,
         "argv",
@@ -121,12 +122,17 @@ def test_broker_cli_creates_all_three_identities_by_default(tmp_path, monkeypatc
             str(pki),
         ],
     )
-    monkeypatch.setattr(demo_mqtt_broker, "_run", lambda application: application.prepare())
+    def prepare(application):
+        captured["application"] = application
+        application.prepare()
+
+    monkeypatch.setattr(demo_mqtt_broker, "_run", prepare)
     monkeypatch.setattr(demo_mqtt_broker.asyncio, "run", lambda _: None)
     demo_mqtt_broker.main()
-    assert {
-        profile for profile in ("rsa", "ecdsa", "pqc") if (pki / profile / "broker.crt").exists()
-    } == {"rsa", "ecdsa", "pqc"}
+    assert (pki / "rsa" / "broker.crt").exists()
+    assert not (pki / "ecdsa" / "broker.crt").exists()
+    assert not (pki / "pqc" / "broker.crt").exists()
+    assert captured["application"].port == 8883
 
 
 def test_broker_cli_rejects_invalid_rsa_key_size(tmp_path):

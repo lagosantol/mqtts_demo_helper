@@ -3,13 +3,20 @@
 """CLI entry point for the local mutual-TLS MQTT broker."""
 
 import argparse
-import asyncio
 from pathlib import Path
 
+from mqtt_tls_bootstrap import configure_cli_tls_profile
+
+configure_cli_tls_profile()
+
+import mqtt_demo
+import asyncio
+
 from mqtt_demo.broker import BrokerApplication
-from mqtt_demo.constants import BROKER_PORT, DEFAULT_ECHO_DELAY_SECONDS, MODES
+from mqtt_demo.constants import BROKER_PORTS, DEFAULT_ECHO_DELAY_SECONDS, MODES
 from mqtt_demo.logging_utils import configure_logging
 from mqtt_demo.pki import EC_CURVES, RSA_KEY_SIZES
+from mqtt_demo.tls import TLSProfile
 
 
 def parse_args() -> argparse.Namespace:
@@ -23,13 +30,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--echo-delay", type=float, default=DEFAULT_ECHO_DELAY_SECONDS)
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=BROKER_PORT)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--broker-pki", type=Path, default=Path("broker-pki"))
     parser.add_argument(
         "--tls-profile",
-        choices=("all", "rsa", "ecdsa", "pqc"),
-        default="all",
-        help="Enabled broker identity or all three (default)",
+        choices=tuple(profile.value for profile in (TLSProfile.RSA, TLSProfile.ECDSA, TLSProfile.PQC)),
+        default=TLSProfile.RSA.value,
+        help="Broker TLS identity and isolated TLS policy (default: rsa)",
     )
     parser.add_argument("--rsa-key-size", type=int, choices=RSA_KEY_SIZES, default=2048)
     parser.add_argument("--ecdsa-curve", choices=tuple(EC_CURVES), default="secp256r1")
@@ -47,6 +54,8 @@ async def _run(application: BrokerApplication) -> None:
 
 def main() -> None:
     args = parse_args()
+    profile = TLSProfile(args.tls_profile)
+    port = args.port if args.port is not None else BROKER_PORTS[profile.value]
     configure_logging()
     try:
         asyncio.run(
@@ -56,11 +65,11 @@ def main() -> None:
                     mode=args.mode,
                     echo_delay=args.echo_delay,
                     host=args.host,
-                    port=args.port,
+                    port=port,
                     pki_dir=args.broker_pki,
                     rsa_key_size=args.rsa_key_size,
                     ec_curve=args.ecdsa_curve,
-                    tls_profile=None if args.tls_profile == "all" else args.tls_profile,
+                    tls_profile=profile,
                 )
             )
         )

@@ -71,7 +71,7 @@ async def broker_factory(temporary_pki: TestPKI):
         pki_dir: Path | None = None,
         rsa_key_size: int = 2048,
         ec_curve: str = "secp256r1",
-        tls_profile: str | None = None,
+        tls_profile: str | None = "rsa",
     ) -> tuple[BrokerApplication, int]:
         port = _free_local_port()
         application = BrokerApplication(

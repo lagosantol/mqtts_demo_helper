@@ -5,7 +5,11 @@
 import argparse
 from pathlib import Path
 
-from mqtt_demo.constants import BROKER_PORT, MODES
+from mqtt_tls_bootstrap import configure_cli_tls_profile
+
+configure_cli_tls_profile()
+
+from mqtt_demo.constants import MODES
 from mqtt_demo.device import DeviceSimulator
 from mqtt_demo.logging_utils import configure_logging
 from mqtt_demo.cli import add_tls_profile_argument, tls_profile_from_args
@@ -17,7 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--identity", required=True)
     parser.add_argument("--broker", required=True, help="Broker DNS name or IP address")
     parser.add_argument("--mode", choices=MODES, default="generic")
-    parser.add_argument("--port", type=int, default=BROKER_PORT)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--device-pki", type=Path, default=Path("device-pki"))
     parser.add_argument("--broker-pki", type=Path, default=Path("broker-pki"))
     add_tls_profile_argument(parser)
@@ -28,6 +32,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    tls_profile = tls_profile_from_args(args)
     configure_logging()
     device: DeviceSimulator | None = None
     try:
@@ -38,7 +43,7 @@ def main() -> None:
             port=args.port,
             pki_dir=args.device_pki,
             broker_pki_dir=args.broker_pki,
-            tls_profile=tls_profile_from_args(args),
+            tls_profile=tls_profile,
             rsa_key_size=args.rsa_key_size,
             ec_curve=args.ecdsa_curve,
         )

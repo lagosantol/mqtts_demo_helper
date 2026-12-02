@@ -13,6 +13,9 @@ and topic mappings that resemble Generic MQTT, AWS IoT Core, and Azure IoT Hub.
 The optional device simulator under `examples/` is only a convenient test
 client; the broker is the main application.
 
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the version history and upgrade
+notes.
+
 The broker runs on one PC without Docker, cloud services, or a database. After
 installing the Python dependencies, all communication and tests are local.
 
@@ -29,8 +32,16 @@ installing the Python dependencies, all communication and tests are local.
 - Delayed echo of accepted D2C messages to the matching C2D topic
 - Broker-owned CA and server certificates persisted under `broker-pki/`
 
-Default listener: `0.0.0.0:8883`. Broker PKI is generated on first start and
-reused on subsequent starts.
+Run three isolated broker processes, one per TLS profile:
+
+| Profile | Default port | TLS policy |
+|---|---:|---|
+| RSA | `8883` | TLS 1.2 only; classical groups |
+| ECDSA | `18883` | TLS 1.2 only; classical groups |
+| ML-DSA-87 | `28883` | TLS 1.3 only; `MLKEM768` only |
+
+Each process binds `0.0.0.0` by default. Broker PKI is generated on first start
+and reused on subsequent starts.
 
 ## Project layout
 
@@ -61,8 +72,10 @@ NOTICE                        Avnet and author attribution
 ## Requirements and installation
 
 - Python 3.12 or newer
-- A free local TCP port 8883, or select a different port with `--port`
-- OpenSSL 3.5+ and cryptography 44.0+ (all TLS identities are enabled by default)
+- Free local TCP ports 8883, 18883, and 28883 (or select different ports with
+  `--port`)
+- OpenSSL 3.5+ and `cryptography` 44.0+ for the ML-KEM-768 / ML-DSA-87 profile;
+  RSA and ECDSA use TLS 1.2 with classical groups
 
 Windows PowerShell:
 
@@ -118,29 +131,38 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-## Start the broker, then add a client CA
+## Start the three brokers, then add a client CA
 
-Start the broker first. It creates the `client-ca/` folder if it does not
-already exist. The broker can start with an empty trust folder; client
-connections will be accepted only after a trusted client CA is added. By
-default, all three broker identities listen on the same port, `8883`; TLS SNI
-selects the RSA, ECDSA, or PQC certificate.
+Each broker process creates the shared `client-ca/` folder if it does not
+already exist. The brokers can start with an empty trust folder; client
+connections will be accepted only after a trusted client CA is added. Open
+three PowerShell terminals and start one profile in each:
 
 ```powershell
-python demo_mqtt_broker.py --mode generic --client-ca client-ca
+python demo_mqtt_broker.py --mode generic --client-ca client-ca --tls-profile rsa
+python demo_mqtt_broker.py --mode generic --client-ca client-ca --tls-profile ecdsa
+python demo_mqtt_broker.py --mode generic --client-ca client-ca --tls-profile pqc
 ```
 
-On first start the broker creates independent CA and server identities under
+The CLI selects the matching bundled OpenSSL policy before TLS is initialized.
+The default ports are `8883` (RSA), `18883` (ECDSA), and `28883` (PQC). Set
+`--port` to override a profile's port. These policies cannot be combined in one
+process: the OpenSSL group policy is process-wide. The broker fails closed if
+an incompatible `OPENSSL_CONF` is set or TLS was initialized too early.
+
+Each process creates its own CA and server identity under
 `broker-pki/rsa/`, `broker-pki/ecdsa/`, and `broker-pki/pqc/`. Their default
 key parameters are RSA 2048, ECDSA `secp256r1`, and ML-DSA-87. Public CA
 certificates are written as `broker-pki/<profile>/broker-ca.crt`; clients use
 the CA matching their selected profile. Private keys remain local; do not
 share them.
 
-Choose the RSA key size and ECDSA curve while creating the identities:
+Choose the RSA key size and ECDSA curve while creating the identities. Apply
+these settings when starting the matching broker process:
 
 ```powershell
-python demo_mqtt_broker.py --client-ca client-ca --rsa-key-size 3072 --ecdsa-curve secp384r1
+python demo_mqtt_broker.py --client-ca client-ca --tls-profile rsa --rsa-key-size 3072
+python demo_mqtt_broker.py --client-ca client-ca --tls-profile ecdsa --ecdsa-curve secp384r1
 ```
 
 `--rsa-key-size` accepts `2048`, `3072`, or `4096`; `--ecdsa-curve` accepts
@@ -162,9 +184,8 @@ python -m examples.create_device_certificate --identity device-pqc --tls-profile
 The RSA key size and ECDSA curve can be selected with `--rsa-key-size` and
 `--ecdsa-curve` on both the certificate-creation and simulator commands.
 
-Run the three test clients in separate terminals. The simulator connects to
-`localhost:8883` and automatically sends the profile SNI
-(`rsa.broker.local`, `ecdsa.broker.local`, or `pqc.broker.local`):
+Run the three test clients in separate terminals. Each simulator selects its
+profile's default port and sends the matching SNI:
 
 ```powershell
 python -m examples.device_simulator --identity device-rsa --tls-profile rsa --device-pki device-pki/rsa --broker-pki broker-pki --broker localhost
@@ -172,13 +193,18 @@ python -m examples.device_simulator --identity device-ecdsa --tls-profile ecdsa 
 python -m examples.device_simulator --identity device-pqc --tls-profile pqc --device-pki device-pki/pqc --broker-pki broker-pki --broker localhost
 ```
 
-RSA and ECDSA use TLS 1.2 or newer. The PQC identity uses TLS 1.3 and
-ML-DSA-87 for its CA and leaf signing keys. ML-KEM-768 key establishment
-depends on the hybrid `X25519MLKEM768` group being enabled by OpenSSL on both
-peers; this project's Python `ssl` API does not force the group's selection.
-The broker chooses a certificate by SNI, not by inspecting the client's
-signature-algorithm list. A client requesting one profile must trust that
-profile's broker CA and present a client certificate from a CA in `client-ca/`.
+RSA and ECDSA connections use TLS 1.2 only with classical key-exchange groups;
+they do not offer or use ML-KEM. The PQC broker uses TLS 1.3 and the sole
+`MLKEM768` group, so a full handshake requires ML-KEM-768 and cannot fall back
+to a classical or hybrid group. The PQC broker and device certificates use
+ML-DSA-87. OpenSSL 3.5+ on both PQC peers must support `MLKEM768`; otherwise
+the handshake fails. Each client must trust the broker CA for its profile and
+present a client certificate from a CA in `client-ca/`.
+
+The simulator selects the bundled OpenSSL configuration from `--tls-profile`
+before TLS starts. Other Python clients must set `OPENSSL_CONF` before starting
+Python: use `mqtt_demo/openssl-classical.cnf` for RSA/ECDSA or
+`mqtt_demo/openssl-pqc.cnf` for ML-KEM-768.
 
 Each client subscribes to its C2D topic and publishes sinusoidal telemetry
 every five seconds. The broker echoes accepted messages to the matching C2D
@@ -198,7 +224,9 @@ Select one mode when starting the broker. Every client must use that same mode.
 For example, start AWS-style topic behavior with:
 
 ```powershell
-python demo_mqtt_broker.py --mode aws --client-ca client-ca
+python demo_mqtt_broker.py --mode aws --client-ca client-ca --tls-profile rsa
+python demo_mqtt_broker.py --mode aws --client-ca client-ca --tls-profile ecdsa
+python demo_mqtt_broker.py --mode aws --client-ca client-ca --tls-profile pqc
 ```
 
 An identity may publish only to its own D2C topic and subscribe only to its own
@@ -213,9 +241,9 @@ logged.
 --client-ca PATH            PEM CA file/chain, or folder of PEM CA files (required)
 --echo-delay SECONDS        Delay before echoing D2C messages (default: 3)
 --host HOST                 Bind address (default: 0.0.0.0)
---port PORT                 TLS listener port (default: 8883)
+--port PORT                 TLS listener port (default by profile: 8883/18883/28883)
 --broker-pki PATH           Broker certificate directory (default: broker-pki)
---tls-profile {all,rsa,ecdsa,pqc}  Enabled identities (default: all)
+--tls-profile {rsa,ecdsa,pqc}  Single broker identity and TLS policy (default: rsa)
 --rsa-key-size {2048,3072,4096}    RSA CA and leaf key size (default: 2048)
 --ecdsa-curve {secp256r1,secp384r1} ECDSA CA and leaf curve (default: secp256r1)
 ```
@@ -225,15 +253,15 @@ The device simulator also accepts `--tls-profile`, `--rsa-key-size`, and
 
 ## VS Code
 
-Open **Run and Debug** and start a broker configuration first:
+Open **Run and Debug** and start each broker profile in its own terminal:
 
-- `MQTT Broker (Generic)` (default)
-- `MQTT Broker (AWS-style)`
-- `MQTT Broker (Azure-style)`
+- `MQTT Broker (RSA, TLS 1.2)` on port `8883`
+- `MQTT Broker (ECDSA, TLS 1.2)` on port `18883`
+- `MQTT Broker (ML-DSA-87 + MLKEM768)` on port `28883`
 
-Start a broker configuration first; it creates the three broker identities
-and `client-ca/` directory. The device simulator can then use any of the
-`rsa`, `ecdsa`, or `pqc` profiles by setting its `--tls-profile` argument.
+Each broker process creates its profile identity and the shared `client-ca/`
+directory. The device simulator selects its matching TLS policy from
+`--tls-profile`.
 
 Create `.venv` and install `requirements.txt` there before using Run and Debug.
 Select that `.venv` interpreter in VS Code.
@@ -241,11 +269,13 @@ Select that `.venv` interpreter in VS Code.
 ## Tests
 
 The automated tests use temporary PKI directories and localhost. They cover
-certificate generation, RSA/ECDSA/PQC SNI certificate selection on the same
-listener, valid and rejected mTLS clients, per-device topic authorization,
-mode-specific echoes, and ten simultaneous test devices.
+certificate generation, RSA/ECDSA TLS 1.2 connections, the strict MLKEM768
+TLS 1.3 handshake, valid and rejected mTLS clients, per-device topic
+authorization, mode-specific echoes, and ten simultaneous test devices.
 
 ```powershell
-pytest -v
-pytest --cov=mqtt_demo -v
+$env:OPENSSL_CONF = (Resolve-Path .\mqtt_demo\openssl-classical.cnf).Path
+pytest -v -m "not pqc"
+$env:OPENSSL_CONF = (Resolve-Path .\mqtt_demo\openssl-pqc.cnf).Path
+pytest -v -m pqc
 ```

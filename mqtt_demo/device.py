@@ -17,7 +17,7 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from mqtt_demo.constants import DEVICE_PKI_DIR, TELEMETRY_INTERVAL_SECONDS, TELEMETRY_PERIOD_SECONDS
+from mqtt_demo.constants import BROKER_PORTS, DEVICE_PKI_DIR, TELEMETRY_INTERVAL_SECONDS, TELEMETRY_PERIOD_SECONDS
 from mqtt_demo.logging_utils import log_category
 from mqtt_demo.models import Mode
 from mqtt_demo.pki import (
@@ -28,7 +28,7 @@ from mqtt_demo.pki import (
     ensure_device_certificate,
     load_certificate,
 )
-from mqtt_demo.tls import TLSProfile, validate_tls_profile
+from mqtt_demo.tls import TLSProfile, validate_tls_policy
 from mqtt_demo.topics import topics_for, validate_identity
 
 LOGGER = logging.getLogger(__name__)
@@ -63,7 +63,7 @@ class DeviceSimulator:
         identity: str,
         broker: str,
         mode: Mode | str = Mode.GENERIC,
-        port: int = 8883,
+        port: int | None = None,
         pki_dir: Path = DEVICE_PKI_DIR,
         broker_pki_dir: Path = Path("broker-pki"),
         telemetry_interval: float = TELEMETRY_INTERVAL_SECONDS,
@@ -75,9 +75,9 @@ class DeviceSimulator:
         self.identity = validate_identity(identity)
         self.broker = broker
         self.mode = Mode(mode)
-        self.port = port
         self.pki_dir = pki_dir
-        self.tls_profile = validate_tls_profile(tls_profile)
+        self.tls_profile = validate_tls_policy(tls_profile)
+        self.port = port if port is not None else BROKER_PORTS[self.tls_profile.value]
         self.broker_ca = broker_pki_dir / self.tls_profile.value / "broker-ca.crt"
         if not self.broker_ca.is_file():
             self.broker_ca = broker_pki_dir / "broker-ca.crt"

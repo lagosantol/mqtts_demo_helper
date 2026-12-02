@@ -5,6 +5,8 @@
 from enum import StrEnum
 import ssl
 
+from mqtt_demo import TLS_POLICY
+
 
 class TLSProfile(StrEnum):
     """Supported TLS configuration profiles."""
@@ -23,16 +25,11 @@ BROKER_SNI_NAMES = {
 
 
 def validate_tls_profile(profile: TLSProfile | str) -> TLSProfile:
-    """Validate profile requirements before creating PKI or TLS contexts."""
+    """Validate certificate algorithm support for a TLS profile."""
     selected = TLSProfile(profile)
     if selected is TLSProfile.DEFAULT:
         selected = TLSProfile.RSA
     if selected is TLSProfile.PQC:
-        if ssl.OPENSSL_VERSION_INFO < (3, 5, 0):
-            raise RuntimeError(
-                "The PQC TLS profile requires OpenSSL 3.5 or newer; "
-                f"this Python uses {ssl.OPENSSL_VERSION}"
-            )
         try:
             from cryptography.hazmat.primitives.asymmetric import mldsa
         except ImportError as exc:
@@ -44,7 +41,32 @@ def validate_tls_profile(profile: TLSProfile | str) -> TLSProfile:
     return selected
 
 
-def configure_tls_context(context: ssl.SSLContext, profile: TLSProfile | str) -> None:
-    """Apply the protocol version required by the selected TLS profile."""
+def validate_tls_policy(profile: TLSProfile | str) -> TLSProfile:
+    """Require the process-wide OpenSSL policy that matches the TLS profile."""
     selected = validate_tls_profile(profile)
-    context.minimum_version = ssl.TLSVersion.TLSv1_3 if selected is TLSProfile.PQC else ssl.TLSVersion.TLSv1_2
+    expected_policy = "pqc" if selected is TLSProfile.PQC else "classical"
+    if TLS_POLICY != expected_policy:
+        raise RuntimeError(
+            f"The {selected.value.upper()} TLS profile requires the "
+            f"{expected_policy} OpenSSL policy. Start it in a separate process "
+            "with the matching OPENSSL_CONF."
+        )
+    if selected is TLSProfile.PQC and ssl.OPENSSL_VERSION_INFO < (3, 5, 0):
+        raise RuntimeError(
+            "The PQC TLS profile with MLKEM768 requires OpenSSL 3.5 or newer; "
+            f"this Python uses {ssl.OPENSSL_VERSION}"
+        )
+    return selected
+
+
+def configure_tls_context(context: ssl.SSLContext, profile: TLSProfile | str) -> None:
+    """Apply the protocol version and session policy for one isolated profile."""
+    selected = validate_tls_policy(profile)
+    version = (
+        ssl.TLSVersion.TLSv1_3
+        if selected is TLSProfile.PQC
+        else ssl.TLSVersion.TLSv1_2
+    )
+    context.minimum_version = version
+    context.maximum_version = version
+    context.options |= ssl.OP_NO_TICKET

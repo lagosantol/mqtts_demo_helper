@@ -38,4 +38,7 @@ License = "https://www.apache.org/licenses/LICENSE-2.0"
 
 [tool.setuptools]
 packages = ["mqtt_demo", "examples"]
-py-modules = ["demo_mqtt_broker"]
+py-modules = ["demo_mqtt_broker", "mqtt_tls_bootstrap"]
+
+[tool.setuptools.package-data]
+mqtt_demo = ["openssl-classical.cnf", "openssl-pqc.cnf"]

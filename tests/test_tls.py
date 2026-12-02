@@ -10,9 +10,25 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 
+from mqtt_demo.broker import BrokerApplication
 from mqtt_demo.device import DeviceSimulator
 from mqtt_demo.pki import CAKeyOptions, ensure_device_certificate
-from mqtt_demo.tls import TLSProfile
+from mqtt_demo.tls import validate_tls_policy
+
+
+def test_classical_process_rejects_pqc_profile():
+    with pytest.raises(RuntimeError, match="requires the pqc OpenSSL policy"):
+        validate_tls_policy("pqc")
+
+
+@pytest.mark.pqc
+def test_pqc_process_rejects_classical_profile():
+    from mqtt_demo import TLS_POLICY
+
+    if TLS_POLICY != "pqc":
+        pytest.skip("PQC profile requires the isolated MLKEM768 OpenSSL policy")
+    with pytest.raises(RuntimeError, match="requires the classical OpenSSL policy"):
+        validate_tls_policy("rsa")
 
 
 @pytest.mark.asyncio
@@ -21,6 +37,7 @@ async def test_valid_certificate_connects(broker_factory, mqtt_client_factory):
     client = await asyncio.to_thread(mqtt_client_factory, "device001", port)
     await client.wait_connected()
     assert client.connected.is_set()
+    assert client.client._sock.version() == "TLSv1.2"
 
 
 @pytest.mark.asyncio
@@ -53,12 +70,18 @@ async def test_ec_signed_broker_and_client_connect(tmp_path, broker_factory, mqt
     )
     await client.wait_connected()
     assert client.connected.is_set()
+    assert client.client._sock.version() == "TLSv1.2"
 
 
 @pytest.mark.asyncio
-async def test_pqc_profile_connects_with_tls13_and_ml_dsa_87(
+@pytest.mark.pqc
+async def test_pqc_profile_connects_with_tls13_mlkem768_and_ml_dsa_87(
     tmp_path, broker_factory, mqtt_client_factory
 ):
+    from mqtt_demo import TLS_POLICY
+
+    if TLS_POLICY != "pqc":
+        pytest.skip("PQC integration requires the isolated MLKEM768 OpenSSL policy")
     if ssl.OPENSSL_VERSION_INFO < (3, 5, 0):
         pytest.skip("PQC profile integration requires OpenSSL 3.5 or newer")
 
@@ -92,65 +115,27 @@ async def test_pqc_profile_connects_with_tls13_and_ml_dsa_87(
     assert client.client._sock.version() == "TLSv1.3"
 
 
-@pytest.mark.asyncio
-async def test_default_broker_selects_each_identity_by_sni(
-    tmp_path, broker_factory
-):
-    device_profiles = {
-        TLSProfile.RSA: ensure_device_certificate(
-            tmp_path / "device-rsa",
-            "device-rsa",
-            CAKeyOptions(algorithm="rsa", rsa_key_size=2048),
-            "rsa",
-            leaf_rsa_key_size=2048,
-        ),
-        TLSProfile.ECDSA: ensure_device_certificate(
-            tmp_path / "device-ecdsa",
-            "device-ecdsa",
-            CAKeyOptions(algorithm="ecdsa", ec_curve="secp256r1"),
-            "ecdsa",
-            leaf_ec_curve="secp256r1",
-        ),
-        TLSProfile.PQC: ensure_device_certificate(
-            tmp_path / "device-pqc",
-            "device-pqc",
-            CAKeyOptions(algorithm="ml-dsa-87"),
-            "ml-dsa-87",
-        ),
-    }
-    client_ca_dir = tmp_path / "client-ca"
-    client_ca_dir.mkdir()
-    for profile, files in device_profiles.items():
-        (client_ca_dir / f"{profile.value}.crt").write_bytes(files.ca_certificate.read_bytes())
+@pytest.mark.parametrize(
+    ("profile", "port"),
+    [("rsa", 8883), ("ecdsa", 18883)],
+)
+def test_classical_profile_default_ports(profile, port, tmp_path):
+    broker = BrokerApplication(client_ca=tmp_path / "client-ca", tls_profile=profile)
+    device = DeviceSimulator(identity="device001", broker="localhost", tls_profile=profile)
+    assert broker.port == port
+    assert device.port == port
 
-    broker, port = await broker_factory(
-        client_ca=client_ca_dir,
-        pki_dir=tmp_path / "broker-pki-all",
-    )
-    assert set(broker.certificate_files_by_profile) == {
-        TLSProfile.RSA,
-        TLSProfile.ECDSA,
-        TLSProfile.PQC,
-    }
-    for profile, files in device_profiles.items():
-        broker_files = broker.certificate_files_by_profile[profile]
-        simulator = DeviceSimulator(
-            identity=f"device-{profile.value}",
-            broker="127.0.0.1",
-            port=port,
-            pki_dir=files.certificate.parent,
-            broker_pki_dir=tmp_path / "broker-pki-all",
-            tls_profile=profile,
-        )
-        simulator.prepare()
-        assert simulator.broker_ca == broker_files.ca_certificate
-        simulator.client = simulator._make_client()
-        try:
-            await asyncio.to_thread(simulator.client.connect, "127.0.0.1", port, 10)
-            simulator.client.loop_start()
-            assert await asyncio.to_thread(simulator._connected.wait, 5)
-        finally:
-            simulator.stop()
+
+@pytest.mark.pqc
+def test_pqc_profile_default_port(tmp_path):
+    from mqtt_demo import TLS_POLICY
+
+    if TLS_POLICY != "pqc":
+        pytest.skip("PQC profile requires the isolated MLKEM768 OpenSSL policy")
+    broker = BrokerApplication(client_ca=tmp_path / "client-ca", tls_profile="pqc")
+    device = DeviceSimulator(identity="device001", broker="localhost", tls_profile="pqc")
+    assert broker.port == 28883
+    assert device.port == 28883
 
 
 @pytest.mark.asyncio
@@ -213,13 +198,15 @@ async def test_missing_client_certificate_is_rejected(
         del mqtt_client, userdata, flags, properties
         if not reason_code.is_failure:
             accepted.set()
-
     client.on_connect = on_connect
     try:
-        await asyncio.to_thread(client.connect, "127.0.0.1", port, 5)
-        client.loop_start()
-        await asyncio.sleep(0.5)
-        assert not accepted.is_set()
+                try:
+                    await asyncio.to_thread(client.connect, "127.0.0.1", port, 5)
+                except (OSError, ssl.SSLError, ConnectionError):
+                    return
+                client.loop_start()
+                await asyncio.sleep(0.5)
+                assert not accepted.is_set()
     finally:
         client.disconnect()
         client.loop_stop()

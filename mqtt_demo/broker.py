@@ -16,7 +16,7 @@ from amqtt.events import BrokerEvents
 from amqtt.mqtt.protocol.broker_handler import BrokerProtocolHandler
 from amqtt.session import Session
 
-from mqtt_demo.constants import BROKER_HOST, BROKER_PORT, BROKER_PKI_DIR, DEFAULT_ECHO_DELAY_SECONDS
+from mqtt_demo.constants import BROKER_HOST, BROKER_PORTS, BROKER_PKI_DIR, DEFAULT_ECHO_DELAY_SECONDS
 from mqtt_demo.logging_utils import log_category
 from mqtt_demo.models import Mode
 from mqtt_demo.pki import (
@@ -26,7 +26,7 @@ from mqtt_demo.pki import (
     ensure_broker_pki_set,
     load_certificate,
 )
-from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, validate_tls_profile
+from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, validate_tls_policy
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class DemoBroker(Broker):
         super().__init__(config)
 
     def _create_ssl_context(self, listener: ListenerConfig) -> ssl.SSLContext:
-        """Create the fallback context and select other identities by TLS SNI."""
+        """Create the profile context and reject TLS SNI for another profile."""
         fallback_profile = next(iter(self.certificate_files))
         fallback = self.certificate_files[fallback_profile]
         context = self.client_ca_store.create_server_ssl_context(
@@ -203,11 +203,11 @@ class BrokerApplication:
         mode: Mode | str = Mode.GENERIC,
         echo_delay: float = DEFAULT_ECHO_DELAY_SECONDS,
         host: str = BROKER_HOST,
-        port: int = BROKER_PORT,
+        port: int | None = None,
         pki_dir: Path = BROKER_PKI_DIR,
         rsa_key_size: int = 2048,
         ec_curve: str = "secp256r1",
-        tls_profile: TLSProfile | str | None = None,
+        tls_profile: TLSProfile | str | None = TLSProfile.RSA,
     ) -> None:
         if echo_delay < 0:
             raise ValueError("Echo delay must be zero or greater")
@@ -215,16 +215,12 @@ class BrokerApplication:
         self.mode = Mode(mode)
         self.echo_delay = echo_delay
         self.host = host
-        self.port = port
         self.pki_dir = pki_dir
         self.rsa_key_size = rsa_key_size
         self.ec_curve = ec_curve
-        if tls_profile is None:
-            self.enabled_profiles = (TLSProfile.RSA, TLSProfile.ECDSA, TLSProfile.PQC)
-        else:
-            self.enabled_profiles = (validate_tls_profile(tls_profile),)
-        if TLSProfile.PQC in self.enabled_profiles:
-            validate_tls_profile(TLSProfile.PQC)
+        profile = validate_tls_policy(tls_profile or TLSProfile.RSA)
+        self.enabled_profiles = (profile,)
+        self.port = port if port is not None else BROKER_PORTS[profile.value]
         self.certificate_files: CertificateFiles | None = None
         self.certificate_files_by_profile: dict[TLSProfile, CertificateFiles] = {}
         self.broker: DemoBroker | None = None
@@ -267,7 +263,7 @@ class BrokerApplication:
             f"Mode: {self.mode.value}\n"
             f"Port: {self.port}\n"
             f"Echo Delay: {self.echo_delay:g} seconds\n\n"
-            "Broker TLS identities (selected by SNI):\n"
+            "Broker TLS profile:\n"
             + "\n".join(identities)
             + "\n\n"
             f"Client CA Subject(s):\n{client_ca_display}\n\n"
