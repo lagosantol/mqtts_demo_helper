@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from mqtt_demo.topics import topics_for
+from mqtts_demo_helper.topics import topics_for
 
 
 @pytest.mark.asyncio

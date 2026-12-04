@@ -17,19 +17,21 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from mqtt_demo.constants import BROKER_PORTS, DEVICE_PKI_DIR, TELEMETRY_INTERVAL_SECONDS, TELEMETRY_PERIOD_SECONDS
-from mqtt_demo.logging_utils import log_category
-from mqtt_demo.models import Mode
-from mqtt_demo.pki import (
+from mqtts_demo_helper.constants import BROKER_PORTS, DEVICE_PKI_DIR, TELEMETRY_INTERVAL_SECONDS, TELEMETRY_PERIOD_SECONDS
+from mqtts_demo_helper.logging_utils import log_category
+from mqtts_demo_helper.models import Mode
+from mqtts_demo_helper.pki import (
     CAKeyOptions,
     CertificateFiles,
+    broker_certificate_files,
     certificate_subject,
     create_client_ssl_context,
+    device_certificate_files,
     ensure_device_certificate,
     load_certificate,
 )
-from mqtt_demo.tls import TLSProfile, validate_tls_policy
-from mqtt_demo.topics import topics_for, validate_identity
+from mqtts_demo_helper.tls import TLSProfile, resolve_tls_version, validate_tls_policy
+from mqtts_demo_helper.topics import topics_for, validate_identity
 
 LOGGER = logging.getLogger(__name__)
 
@@ -71,18 +73,26 @@ class DeviceSimulator:
         tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
         rsa_key_size: int = 2048,
         ec_curve: str = "secp256r1",
+        tls_version: str | None = None,
     ) -> None:
         self.identity = validate_identity(identity)
         self.broker = broker
         self.mode = Mode(mode)
         self.pki_dir = pki_dir
         self.tls_profile = validate_tls_policy(tls_profile)
+        resolve_tls_version(self.tls_profile, tls_version)
+        self.tls_version = tls_version
         self.port = port if port is not None else BROKER_PORTS[self.tls_profile.value]
-        self.broker_ca = broker_pki_dir / self.tls_profile.value / "broker-ca.crt"
-        if not self.broker_ca.is_file():
-            self.broker_ca = broker_pki_dir / "broker-ca.crt"
         self.rsa_key_size = rsa_key_size
         self.ec_curve = ec_curve
+        algorithm = {
+            TLSProfile.RSA: "rsa",
+            TLSProfile.ECDSA: "ecdsa",
+            TLSProfile.PQC: "ml-dsa-87",
+        }[self.tls_profile]
+        self.broker_ca = broker_certificate_files(
+            broker_pki_dir, algorithm, rsa_key_size, ec_curve
+        ).ca_certificate
         self.telemetry_interval = telemetry_interval
         self.telemetry_period = telemetry_period
         if self.telemetry_interval <= 0 or self.telemetry_period <= 0:
@@ -104,10 +114,13 @@ class DeviceSimulator:
         leaf_key_algorithm = (
             "ml-dsa-87" if self.tls_profile is TLSProfile.PQC else self.tls_profile.value
         )
+        files = device_certificate_files(
+            self.pki_dir, self.identity, leaf_key_algorithm, self.rsa_key_size, self.ec_curve
+        )
         self.files = ensure_device_certificate(
             self.pki_dir,
             self.identity,
-            ca_options,
+            None if files.ca_certificate.exists() else ca_options,
             leaf_key_algorithm,
             leaf_rsa_key_size=self.rsa_key_size,
             leaf_ec_curve=self.ec_curve,
@@ -115,7 +128,7 @@ class DeviceSimulator:
         if not self.broker_ca.is_file():
             raise FileNotFoundError(
                 f"Broker CA certificate not found: {self.broker_ca}. "
-                "Start the broker once and copy its broker-ca.crt into broker-pki."
+                "Start the broker once and copy its matching CA certificate into broker-pki."
             )
 
     def startup_information(self) -> str:
@@ -185,7 +198,12 @@ class DeviceSimulator:
             reconnect_on_failure=True,
         )
         client.tls_set_context(
-            create_client_ssl_context(self.files, self.broker_ca, self.tls_profile)
+            create_client_ssl_context(
+                self.files,
+                self.broker_ca,
+                self.tls_profile,
+                self.tls_version,
+            )
         )
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect

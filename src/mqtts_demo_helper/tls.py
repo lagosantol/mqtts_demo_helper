@@ -5,7 +5,7 @@
 from enum import StrEnum
 import ssl
 
-from mqtt_demo import TLS_POLICY
+from mqtts_demo_helper import TLS_POLICY
 
 
 class TLSProfile(StrEnum):
@@ -59,14 +59,27 @@ def validate_tls_policy(profile: TLSProfile | str) -> TLSProfile:
     return selected
 
 
-def configure_tls_context(context: ssl.SSLContext, profile: TLSProfile | str) -> None:
-    """Apply the protocol version and session policy for one isolated profile."""
+def resolve_tls_version(
+    profile: TLSProfile | str,
+    tls_version: str | None = None,
+) -> ssl.TLSVersion:
+    """Resolve and validate the TLS version for a profile."""
     selected = validate_tls_policy(profile)
-    version = (
-        ssl.TLSVersion.TLSv1_3
-        if selected is TLSProfile.PQC
-        else ssl.TLSVersion.TLSv1_2
-    )
+    if tls_version is not None and tls_version not in {"1.2", "1.3"}:
+        raise ValueError("TLS version must be '1.2' or '1.3'")
+    if selected is TLSProfile.PQC and tls_version == "1.2":
+        raise ValueError("The PQC TLS profile requires TLS 1.3; TLS 1.2 is not supported")
+    selected_version = tls_version or ("1.3" if selected is TLSProfile.PQC else "1.2")
+    return ssl.TLSVersion.TLSv1_3 if selected_version == "1.3" else ssl.TLSVersion.TLSv1_2
+
+
+def configure_tls_context(
+    context: ssl.SSLContext,
+    profile: TLSProfile | str,
+    tls_version: str | None = None,
+) -> None:
+    """Apply the protocol version and session policy for one isolated profile."""
+    version = resolve_tls_version(profile, tls_version)
     context.minimum_version = version
     context.maximum_version = version
     context.options |= ssl.OP_NO_TICKET

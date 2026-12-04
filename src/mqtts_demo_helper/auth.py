@@ -11,10 +11,10 @@ from amqtt.plugins.base import BaseAuthPlugin, BaseTopicPlugin
 from amqtt.session import Session
 from cryptography import x509
 
-from mqtt_demo.logging_utils import log_category
-from mqtt_demo.models import Mode
-from mqtt_demo.pki import certificate_identity
-from mqtt_demo.topics import is_authorized
+from mqtts_demo_helper.logging_utils import log_category
+from mqtts_demo_helper.models import Mode
+from mqtts_demo_helper.pki import certificate_identity
+from mqtts_demo_helper.topics import is_authorized
 
 LOGGER = logging.getLogger(__name__)
 
@@ -42,8 +42,8 @@ class CertificateAuthPlugin(BaseAuthPlugin):
             return False
 
         identity = identity_info.identity
-        session.attributes["mqtt_demo.identity"] = identity
-        session.attributes["mqtt_demo.certificate"] = identity_info
+        session.attributes["mqtts_demo_helper.identity"] = identity
+        session.attributes["mqtts_demo_helper.certificate"] = identity_info
         session.username = identity
         remote = session.remote_address or "unknown"
         log_category(
@@ -82,7 +82,7 @@ class DeviceTopicAuthorizationPlugin(BaseTopicPlugin):
         topic: str | None = None,
         action: Action | None = None,
     ) -> bool:
-        identity = session.attributes.get("mqtt_demo.identity") if session else None
+        identity = session.attributes.get("mqtts_demo_helper.identity") if session else None
         action_name = (
             "publish"
             if action == Action.PUBLISH

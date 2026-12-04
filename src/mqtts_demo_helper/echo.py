@@ -11,9 +11,9 @@ from typing import Any
 from amqtt.broker import BrokerContext
 from amqtt.plugins.base import BasePlugin
 
-from mqtt_demo.logging_utils import log_category
-from mqtt_demo.models import Mode
-from mqtt_demo.topics import topics_for
+from mqtts_demo_helper.logging_utils import log_category
+from mqtts_demo_helper.models import Mode
+from mqtts_demo_helper.topics import topics_for
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ class BrokerEventPlugin(BasePlugin[BrokerContext]):
             LOGGER,
             "MQTT",
             "CONNECTED identity=%s ClientId=%s Timestamp=%s",
-            client_session.attributes.get("mqtt_demo.identity", "unknown"),
+            client_session.attributes.get("mqtts_demo_helper.identity", "unknown"),
             client_id,
             datetime.now(timezone.utc).isoformat(),
         )
@@ -47,13 +47,13 @@ class BrokerEventPlugin(BasePlugin[BrokerContext]):
             LOGGER,
             "MQTT",
             "DISCONNECTED identity=%s ClientId=%s",
-            client_session.attributes.get("mqtt_demo.identity", "unknown"),
+            client_session.attributes.get("mqtts_demo_helper.identity", "unknown"),
             client_id,
         )
 
     async def on_broker_client_subscribed(self, *, client_id: str, topic: str, qos: int) -> None:
         session = self.context.get_session(client_id)
-        identity = session.attributes.get("mqtt_demo.identity", "unknown") if session else "unknown"
+        identity = session.attributes.get("mqtts_demo_helper.identity", "unknown") if session else "unknown"
         log_category(
             LOGGER,
             "MQTT",
@@ -67,7 +67,7 @@ class BrokerEventPlugin(BasePlugin[BrokerContext]):
         session = self.context.get_session(client_id)
         if session is None:
             return
-        identity = session.attributes.get("mqtt_demo.identity")
+        identity = session.attributes.get("mqtts_demo_helper.identity")
         topic = message.topic
         payload = bytes(message.data or b"")
         log_category(

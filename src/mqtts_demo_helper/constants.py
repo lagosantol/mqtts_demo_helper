@@ -8,7 +8,7 @@ BROKER_HOST = "0.0.0.0"
 BROKER_PORT = 8883
 BROKER_PORTS = {
     "rsa": 8883,
-    "ecdsa": 18883,
+    "ecdsa": 8883,
     "pqc": 28883,
 }
 BROKER_PKI_DIR = Path("broker-pki")

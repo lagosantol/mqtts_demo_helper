@@ -3,17 +3,24 @@
 """Mutual-TLS admission and client-certificate rejection tests."""
 
 import asyncio
+import socket
 import ssl
+import threading
 
 import paho.mqtt.client as mqtt
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 
-from mqtt_demo.broker import BrokerApplication
-from mqtt_demo.device import DeviceSimulator
-from mqtt_demo.pki import CAKeyOptions, ensure_device_certificate
-from mqtt_demo.tls import validate_tls_policy
+from mqtts_demo_helper.broker import BrokerApplication
+from mqtts_demo_helper.device import DeviceSimulator
+from mqtts_demo_helper.pki import (
+    CAKeyOptions,
+    ClientCAStore,
+    create_client_ssl_context,
+    ensure_device_certificate,
+)
+from mqtts_demo_helper.tls import validate_tls_policy
 
 
 def test_classical_process_rejects_pqc_profile():
@@ -21,9 +28,170 @@ def test_classical_process_rejects_pqc_profile():
         validate_tls_policy("pqc")
 
 
+@pytest.mark.parametrize(
+    ("profile", "size", "curve", "version", "expected"),
+    [
+        ("rsa", 3072, "secp256r1", "1.2", "RSA-3072:TLS1.2:18883"),
+        ("ecdsa", 2048, "secp384r1", "1.3", "ECDSA-secp384r1:TLS1.3:18883"),
+    ],
+)
+def test_broker_startup_displays_complete_tls_profile(
+    tmp_path, profile, size, curve, version, expected
+):
+    broker = BrokerApplication(
+        client_ca=tmp_path / "client-ca", pki_dir=tmp_path / "broker-pki",
+        port=18883, tls_profile=profile, tls_version=version,
+        rsa_key_size=size, ec_curve=curve,
+    )
+    broker.prepare()
+    output = broker.startup_information()
+    assert f"TLS Profile: {expected}" in output
+    assert f"(SNI: {profile}.broker.local)" in output
+    assert "Broker TLS profile:" not in output
+    assert f"identity on {broker.host}:{broker.port}" not in output
+    supervised = broker.startup_information(supervised=True)
+    assert f"SNI: {profile}.broker.local" in supervised
+    assert "TLS Profile:" not in supervised
+    assert expected not in supervised
+    for removed in (
+        "\nPort:", "\nTLS version:", "Client CA Subject(s):", "Mutual TLS Enabled:",
+        "  CA Subject:", "  Certificate Subject:", "  Public CA:",
+    ):
+        assert removed not in output
+
+
+@pytest.mark.parametrize(
+    ("profile", "tls_version", "expected_version"),
+    [
+        ("rsa", "1.2", ssl.TLSVersion.TLSv1_2),
+        ("rsa", "1.3", ssl.TLSVersion.TLSv1_3),
+        ("ecdsa", "1.2", ssl.TLSVersion.TLSv1_2),
+        ("ecdsa", "1.3", ssl.TLSVersion.TLSv1_3),
+    ],
+)
+def test_classical_tls_version_configures_server_and_client_contexts(
+    profile, tls_version, expected_version, temporary_pki
+):
+    from mqtts_demo_helper import TLS_POLICY
+
+    if TLS_POLICY != "classical":
+        pytest.skip("Classical TLS context test requires the isolated classical OpenSSL policy")
+
+    broker_profile_dir = temporary_pki.broker_pki
+    name = "rsa-2048" if profile == "rsa" else "ecdsa-secp256r1"
+    broker_certificate = broker_profile_dir / f"broker-{name}.crt"
+    broker_key = broker_profile_dir / f"broker-{name}.key"
+    server_context = ClientCAStore(temporary_pki.client_ca).create_server_ssl_context(
+        broker_certificate,
+        broker_key,
+        profile,
+        tls_version,
+    )
+    client_files = temporary_pki.device_files["device001"]
+    client_context = create_client_ssl_context(
+        client_files,
+        broker_profile_dir / f"ca-broker-{name}.crt",
+        profile,
+        tls_version,
+    )
+
+    for context in (server_context, client_context):
+        assert context.minimum_version is expected_version
+        assert context.maximum_version is expected_version
+
+
+def test_classical_client_defaults_to_tls12_through_tls13(temporary_pki):
+    from mqtts_demo_helper import TLS_POLICY
+
+    if TLS_POLICY != "classical":
+        pytest.skip("Classical TLS context test requires the isolated classical OpenSSL policy")
+
+    client_files = temporary_pki.device_files["device001"]
+    context = create_client_ssl_context(
+        client_files,
+        temporary_pki.broker_pki / "ca-broker-rsa-2048.crt",
+        "rsa",
+    )
+
+    assert context.minimum_version is ssl.TLSVersion.TLSv1_2
+    assert context.maximum_version is ssl.TLSVersion.TLSv1_3
+
+
+@pytest.mark.parametrize(
+    ("tls_version", "expected_version"),
+    [
+        ("1.2", "TLSv1.2"),
+        ("1.3", "TLSv1.3"),
+    ],
+)
+def test_classical_client_default_negotiates_with_both_tls_versions(
+    tls_version, expected_version, temporary_pki
+):
+    from mqtts_demo_helper import TLS_POLICY
+
+    if TLS_POLICY != "classical":
+        pytest.skip("Classical TLS context test requires the isolated classical OpenSSL policy")
+
+    device_files = temporary_pki.device_files["device001"]
+    broker_profile_dir = temporary_pki.broker_pki
+    server_context = ClientCAStore(device_files.ca_certificate).create_server_ssl_context(
+        broker_profile_dir / "broker-rsa-2048.crt",
+        broker_profile_dir / "broker-rsa-2048.key",
+        "rsa",
+        tls_version,
+    )
+    client_context = create_client_ssl_context(
+        device_files,
+        broker_profile_dir / "ca-broker-rsa-2048.crt",
+        "rsa",
+    )
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(5)
+    host, port = listener.getsockname()
+    server_versions: list[str] = []
+    server_handshake_complete = threading.Event()
+
+    def accept_tls_connection() -> None:
+        connection, _ = listener.accept()
+        tls_socket = server_context.wrap_socket(connection, server_side=True)
+        server_versions.append(tls_socket.version())
+        server_handshake_complete.set()
+        tls_socket.close()
+
+    server_thread = threading.Thread(target=accept_tls_connection)
+    server_thread.start()
+    try:
+        with socket.create_connection((host, port), timeout=5) as connection:
+            with client_context.wrap_socket(connection, server_hostname="rsa.broker.local") as tls_socket:
+                assert tls_socket.version() == expected_version
+                assert server_handshake_complete.wait(timeout=5)
+    finally:
+        listener.close()
+        server_thread.join(timeout=5)
+    assert not server_thread.is_alive()
+    assert server_versions == [expected_version]
+
+
+@pytest.mark.pqc
+def test_pqc_profile_rejects_tls12():
+    from mqtts_demo_helper import TLS_POLICY
+
+    if TLS_POLICY != "pqc":
+        pytest.skip("PQC profile requires the isolated MLKEM768 OpenSSL policy")
+    with pytest.raises(ValueError, match="requires TLS 1.3"):
+        DeviceSimulator(
+            identity="device001",
+            broker="localhost",
+            tls_profile="pqc",
+            tls_version="1.2",
+        )
+
+
 @pytest.mark.pqc
 def test_pqc_process_rejects_classical_profile():
-    from mqtt_demo import TLS_POLICY
+    from mqtts_demo_helper import TLS_POLICY
 
     if TLS_POLICY != "pqc":
         pytest.skip("PQC profile requires the isolated MLKEM768 OpenSSL policy")
@@ -78,7 +246,7 @@ async def test_ec_signed_broker_and_client_connect(tmp_path, broker_factory, mqt
 async def test_pqc_profile_connects_with_tls13_mlkem768_and_ml_dsa_87(
     tmp_path, broker_factory, mqtt_client_factory
 ):
-    from mqtt_demo import TLS_POLICY
+    from mqtts_demo_helper import TLS_POLICY
 
     if TLS_POLICY != "pqc":
         pytest.skip("PQC integration requires the isolated MLKEM768 OpenSSL policy")
@@ -93,6 +261,9 @@ async def test_pqc_profile_connects_with_tls13_mlkem768_and_ml_dsa_87(
         pki_dir=tmp_path / "broker-pqc-pki",
         tls_profile="pqc",
     )
+    assert f"ML-DSA-87:TLS1.3:{port}" in broker.startup_information()
+    assert "SNI: pqc.broker.local" in broker.startup_information(supervised=True)
+    assert "TLS Profile:" not in broker.startup_information(supervised=True)
     assert broker.certificate_files is not None
     broker_certificate = x509.load_pem_x509_certificate(
         broker.certificate_files.certificate.read_bytes()
@@ -117,7 +288,7 @@ async def test_pqc_profile_connects_with_tls13_mlkem768_and_ml_dsa_87(
 
 @pytest.mark.parametrize(
     ("profile", "port"),
-    [("rsa", 8883), ("ecdsa", 18883)],
+    [("rsa", 8883), ("ecdsa", 8883)],
 )
 def test_classical_profile_default_ports(profile, port, tmp_path):
     broker = BrokerApplication(client_ca=tmp_path / "client-ca", tls_profile=profile)
@@ -128,7 +299,7 @@ def test_classical_profile_default_ports(profile, port, tmp_path):
 
 @pytest.mark.pqc
 def test_pqc_profile_default_port(tmp_path):
-    from mqtt_demo import TLS_POLICY
+    from mqtts_demo_helper import TLS_POLICY
 
     if TLS_POLICY != "pqc":
         pytest.skip("PQC profile requires the isolated MLKEM768 OpenSSL policy")
@@ -182,7 +353,7 @@ async def test_missing_client_certificate_is_rejected(
     _, port = await broker_factory("generic")
     context = ssl.create_default_context(
         ssl.Purpose.SERVER_AUTH,
-        cafile=str(temporary_pki.broker_pki / "rsa" / "broker-ca.crt"),
+        cafile=str(temporary_pki.broker_pki / "ca-broker-rsa-2048.crt"),
     )
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="missing-cert")
     client.tls_set_context(context)
@@ -217,7 +388,7 @@ def test_wrong_private_key_is_rejected(temporary_pki):
     wrong = temporary_pki.device_files["device002"]
     context = ssl.create_default_context(
         ssl.Purpose.SERVER_AUTH,
-        cafile=str(temporary_pki.broker_pki / "rsa" / "broker-ca.crt"),
+        cafile=str(temporary_pki.broker_pki / "ca-broker-rsa-2048.crt"),
     )
     with pytest.raises(ssl.SSLError):
         context.load_cert_chain(str(valid.certificate), str(wrong.key))

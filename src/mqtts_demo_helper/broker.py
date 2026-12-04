@@ -16,17 +16,16 @@ from amqtt.events import BrokerEvents
 from amqtt.mqtt.protocol.broker_handler import BrokerProtocolHandler
 from amqtt.session import Session
 
-from mqtt_demo.constants import BROKER_HOST, BROKER_PORTS, BROKER_PKI_DIR, DEFAULT_ECHO_DELAY_SECONDS
-from mqtt_demo.logging_utils import log_category
-from mqtt_demo.models import Mode
-from mqtt_demo.pki import (
+from mqtts_demo_helper.constants import BROKER_HOST, BROKER_PORTS, BROKER_PKI_DIR, DEFAULT_ECHO_DELAY_SECONDS
+from mqtts_demo_helper.logging_utils import log_category
+from mqtts_demo_helper.models import Mode
+from mqtts_demo_helper.pki import (
     CertificateFiles,
     ClientCAStore,
-    certificate_subject,
     ensure_broker_pki_set,
-    load_certificate,
 )
-from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, validate_tls_policy
+from mqtts_demo_helper.profiles import format_tls_profile
+from mqtts_demo_helper.tls import BROKER_SNI_NAMES, TLSProfile, validate_tls_policy
 
 LOGGER = logging.getLogger(__name__)
 
@@ -39,9 +38,11 @@ class DemoBroker(Broker):
         config: dict[str, Any],
         client_ca_store: ClientCAStore,
         certificate_files: dict[TLSProfile, CertificateFiles],
+        tls_version: str | None = None,
     ) -> None:
         self.client_ca_store = client_ca_store
         self.certificate_files = certificate_files
+        self.tls_version = tls_version
         super().__init__(config)
 
     def _create_ssl_context(self, listener: ListenerConfig) -> ssl.SSLContext:
@@ -52,6 +53,7 @@ class DemoBroker(Broker):
             fallback.certificate,
             fallback.key,
             fallback_profile,
+            self.tls_version,
         )
 
         def select_certificate(
@@ -77,6 +79,7 @@ class DemoBroker(Broker):
                 files.certificate,
                 files.key,
                 profile,
+                self.tls_version,
             )
             return None
 
@@ -179,7 +182,7 @@ class DemoBroker(Broker):
                 LOGGER,
                 "SECURITY",
                 "DENIED identity=%s action=publish topic=%s",
-                client_session.attributes.get("mqtt_demo.identity", "unknown"),
+                client_session.attributes.get("mqtts_demo_helper.identity", "unknown"),
                 topic,
             )
         else:
@@ -208,6 +211,7 @@ class BrokerApplication:
         rsa_key_size: int = 2048,
         ec_curve: str = "secp256r1",
         tls_profile: TLSProfile | str | None = TLSProfile.RSA,
+        tls_version: str | None = None,
     ) -> None:
         if echo_delay < 0:
             raise ValueError("Echo delay must be zero or greater")
@@ -218,6 +222,7 @@ class BrokerApplication:
         self.pki_dir = pki_dir
         self.rsa_key_size = rsa_key_size
         self.ec_curve = ec_curve
+        self.tls_version = tls_version
         profile = validate_tls_policy(tls_profile or TLSProfile.RSA)
         self.enabled_profiles = (profile,)
         self.port = port if port is not None else BROKER_PORTS[profile.value]
@@ -238,36 +243,26 @@ class BrokerApplication:
         )
         self.certificate_files = self.certificate_files_by_profile[self.enabled_profiles[0]]
 
-    def startup_information(self) -> str:
-        """Return operator-facing broker configuration and broker CA PEM."""
+    def startup_information(self, *, supervised: bool = False) -> str:
+        """Return the operator-facing broker configuration."""
         if self.certificate_files is None:
             raise RuntimeError("Broker PKI has not been prepared")
-        client_ca_subjects = ClientCAStore(self.client_ca).subjects()
-        client_ca_display = "\n".join(client_ca_subjects) or "No valid client CA certificates currently loaded"
         identities = []
         for profile in self.enabled_profiles:
-            files = self.certificate_files_by_profile[profile]
-            broker_ca = load_certificate(files.ca_certificate)
-            broker_certificate = load_certificate(files.certificate)
-            identities.append(
-                f"{profile.value.upper()} identity on {self.host}:{self.port} "
-                f"(SNI: {BROKER_SNI_NAMES[profile]})\n"
-                f"  CA Subject: {certificate_subject(broker_ca)}\n"
-                f"  Certificate Subject: {certificate_subject(broker_certificate)}\n"
-                f"  Public CA: {files.ca_certificate}"
-            )
+            version = self.tls_version or ("1.3" if profile is TLSProfile.PQC else "1.2")
+            sni = BROKER_SNI_NAMES[profile]
+            if supervised:
+                identities.append(f"SNI: {sni}")
+            else:
+                identity = format_tls_profile(
+                    profile, self.rsa_key_size, self.ec_curve, version, self.port
+                )
+                identities.append(f"TLS Profile: {identity} (SNI: {sni})")
         return (
-            "==================================================\n"
             "Demo MQTT Broker\n"
-            "==================================================\n\n"
             f"Mode: {self.mode.value}\n"
-            f"Port: {self.port}\n"
-            f"Echo Delay: {self.echo_delay:g} seconds\n\n"
-            "Broker TLS profile:\n"
+            f"Echo Delay: {self.echo_delay:g} seconds\n"
             + "\n".join(identities)
-            + "\n\n"
-            f"Client CA Subject(s):\n{client_ca_display}\n\n"
-            "Mutual TLS Enabled: Yes"
         )
 
     async def start(self) -> None:
@@ -288,9 +283,9 @@ class BrokerApplication:
                 }
             },
             "plugins": {
-                "mqtt_demo.auth.CertificateAuthPlugin": {},
-                "mqtt_demo.auth.DeviceTopicAuthorizationPlugin": {"mode": self.mode.value},
-                "mqtt_demo.echo.BrokerEventPlugin": {
+                "mqtts_demo_helper.auth.CertificateAuthPlugin": {},
+                "mqtts_demo_helper.auth.DeviceTopicAuthorizationPlugin": {"mode": self.mode.value},
+                "mqtts_demo_helper.echo.BrokerEventPlugin": {
                     "mode": self.mode.value,
                     "echo_delay": self.echo_delay,
                 },
@@ -300,6 +295,7 @@ class BrokerApplication:
             config,
             ClientCAStore(self.client_ca),
             self.certificate_files_by_profile,
+            self.tls_version,
         )
         await self.broker.start()
         log_category(LOGGER, "INFO", "Broker listening on %s:%s", self.host, self.port)

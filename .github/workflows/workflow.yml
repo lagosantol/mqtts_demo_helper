@@ -42,16 +42,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install project and test dependencies
-        run: python -m pip install ".[test]"
+        run: python -m pip install -e ".[test]"
       - name: Run classical TLS tests
         if: matrix.tls_policy == 'classical'
         env:
-          OPENSSL_CONF: ${{ github.workspace }}/mqtt_demo/openssl-${{ matrix.tls_policy }}.cnf
+          OPENSSL_CONF: ${{ github.workspace }}/src/mqtts_demo_helper/openssl-${{ matrix.tls_policy }}.cnf
         run: python -m pytest -v -m "not pqc"
       - name: Run PQC TLS tests
         if: matrix.tls_policy == 'pqc'
         env:
-          OPENSSL_CONF: ${{ github.workspace }}/mqtt_demo/openssl-${{ matrix.tls_policy }}.cnf
+          OPENSSL_CONF: ${{ github.workspace }}/src/mqtts_demo_helper/openssl-${{ matrix.tls_policy }}.cnf
         run: python -m pytest -v -m pqc
 
   build:

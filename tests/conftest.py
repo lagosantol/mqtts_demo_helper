@@ -18,9 +18,9 @@ import paho.mqtt.client as mqtt
 import pytest
 import pytest_asyncio
 
-from mqtt_demo.broker import BrokerApplication
-from mqtt_demo.device import ProfileMQTTClient
-from mqtt_demo.pki import CertificateFiles, ensure_broker_pki_set, ensure_device_certificate
+from mqtts_demo_helper.broker import BrokerApplication
+from mqtts_demo_helper.device import ProfileMQTTClient
+from mqtts_demo_helper.pki import CertificateFiles, ensure_broker_pki_set, ensure_device_certificate
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,7 @@ async def broker_factory(temporary_pki: TestPKI):
         rsa_key_size: int = 2048,
         ec_curve: str = "secp256r1",
         tls_profile: str | None = "rsa",
+        tls_version: str | None = None,
     ) -> tuple[BrokerApplication, int]:
         port = _free_local_port()
         application = BrokerApplication(
@@ -84,6 +85,7 @@ async def broker_factory(temporary_pki: TestPKI):
             rsa_key_size=rsa_key_size,
             ec_curve=ec_curve,
             tls_profile=tls_profile,
+            tls_version=tls_version,
         )
         await application.start()
         applications.append(application)
@@ -196,7 +198,7 @@ def mqtt_client_factory(temporary_pki: TestPKI):
             identity,
             port,
             selected_files,
-            broker_ca or temporary_pki.broker_pki / "rsa" / "broker-ca.crt",
+            broker_ca or temporary_pki.broker_pki / "ca-broker-rsa-2048.crt",
             client_id=client_id,
             tls_server_name=tls_server_name,
         )

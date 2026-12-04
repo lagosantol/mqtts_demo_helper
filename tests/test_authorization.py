@@ -7,8 +7,8 @@ import logging
 
 import pytest
 
-from mqtt_demo.models import Mode
-from mqtt_demo.topics import is_authorized, topics_for
+from mqtts_demo_helper.models import Mode
+from mqtts_demo_helper.topics import is_authorized, topics_for
 
 
 @pytest.mark.parametrize(

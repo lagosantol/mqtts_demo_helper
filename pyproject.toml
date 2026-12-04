@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mqtts_demo_helper"
-version = "1.1.1"
+version = "2.0.0.dev0"
 description = "Offline mutual-TLS MQTT broker demonstration and test helpers"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -29,16 +29,19 @@ test = [
 ]
 
 [project.scripts]
-demo-mqtt-broker = "demo_mqtt_broker:main"
-demo-mqtt-test-client = "examples.device_simulator:main"
-demo-mqtt-create-device-certificate = "examples.create_device_certificate:main"
+mqtts-demo-broker = "mqtts_demo_broker:main"
+mqtts-demo-test-client = "examples.device_simulator:main"
+mqtts-demo-create-device-certificate = "examples.create_device_certificate:main"
 
 [project.urls]
 License = "https://www.apache.org/licenses/LICENSE-2.0"
 
 [tool.setuptools]
-packages = ["mqtt_demo", "examples"]
-py-modules = ["demo_mqtt_broker", "mqtt_tls_bootstrap"]
+packages = ["mqtts_demo_helper", "examples"]
+py-modules = ["mqtts_demo_broker", "mqtt_tls_bootstrap"]
+
+[tool.setuptools.package-dir]
+mqtts_demo_helper = "src/mqtts_demo_helper"
 
 [tool.setuptools.package-data]
-mqtt_demo = ["openssl-classical.cnf", "openssl-pqc.cnf"]
+mqtts_demo_helper = ["openssl-classical.cnf", "openssl-pqc.cnf"]

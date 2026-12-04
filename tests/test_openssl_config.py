@@ -62,7 +62,7 @@ def _client_hello(sock: socket.socket) -> bytes:
 
 @pytest.mark.pqc
 def test_client_offers_only_mlkem768():
-    from mqtt_demo import TLS_POLICY
+    from mqtts_demo_helper import TLS_POLICY
 
     if TLS_POLICY != "pqc":
         pytest.skip("MLKEM768 test requires the isolated PQC OpenSSL policy")

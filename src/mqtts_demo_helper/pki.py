@@ -20,10 +20,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mldsa, padding, rsa
 from cryptography.x509.oid import NameOID
 
-from mqtt_demo.logging_utils import log_category
-from mqtt_demo.models import CertificateIdentity
-from mqtt_demo.tls import BROKER_SNI_NAMES, TLSProfile, configure_tls_context
-from mqtt_demo.topics import validate_identity
+from mqtts_demo_helper.logging_utils import log_category
+from mqtts_demo_helper.models import CertificateIdentity
+from mqtts_demo_helper.tls import BROKER_SNI_NAMES, TLSProfile, configure_tls_context
+from mqtts_demo_helper.topics import validate_identity
 
 LOGGER = logging.getLogger(__name__)
 
@@ -136,12 +136,13 @@ class ClientCAStore:
         certificate: Path,
         key: Path,
         tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
+        tls_version: str | None = None,
     ) -> ssl.SSLContext:
         """Build a fresh mTLS context using the certificates currently on disk."""
         with self._lock:
             certificates = self.scan()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            configure_tls_context(context, tls_profile)
+            configure_tls_context(context, tls_profile, tls_version)
             context.verify_mode = ssl.CERT_REQUIRED
             context.load_cert_chain(str(certificate), str(key))
             if certificates:
@@ -194,11 +195,12 @@ def _validate_key_pair(certificate: x509.Certificate, key: LeafKey, path: Path) 
 
 
 def _create_ca(
-    directory: Path, common_name: str, options: CAKeyOptions
+    directory: Path, common_name: str, options: CAKeyOptions, filename: str,
+    *, previous_common_name: str | None = None,
 ) -> tuple[Path, Path, x509.Certificate, CAKey]:
     directory.mkdir(parents=True, exist_ok=True)
-    certificate_path = directory / f"{'broker' if 'Broker' in common_name else 'device'}-ca.crt"
-    key_path = directory / f"{'broker' if 'Broker' in common_name else 'device'}-ca.key"
+    certificate_path = directory / f"{filename}.crt"
+    key_path = directory / f"{filename}.key"
     if certificate_path.exists() and key_path.exists():
         certificate = x509.load_pem_x509_certificate(certificate_path.read_bytes())
         key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
@@ -206,7 +208,10 @@ def _create_ca(
             raise ValueError(f"CA key at {key_path} is not RSA, ECDSA, or ML-DSA-87")
         _validate_key_pair(certificate, key, certificate_path)
         options.validate_existing(key)
-        if certificate.subject != _name(common_name) or certificate.issuer != certificate.subject:
+        accepted_subjects = {_name(common_name)}
+        if previous_common_name is not None:
+            accepted_subjects.add(_name(previous_common_name))
+        if certificate.subject not in accepted_subjects or certificate.issuer != certificate.subject:
             raise ValueError(f"CA certificate at {certificate_path} has an unexpected subject or issuer")
         try:
             if not certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
@@ -359,6 +364,41 @@ def _create_leaf(
     return certificate, key
 
 
+def _key_parameter_name(
+    leaf_key_algorithm: LeafKeyAlgorithm,
+    rsa_key_size: int = 2048,
+    ec_curve: str = "secp256r1",
+) -> str:
+    if leaf_key_algorithm == "rsa":
+        if rsa_key_size not in RSA_KEY_SIZES:
+            raise ValueError(f"RSA key size must be one of {RSA_KEY_SIZES}")
+        return f"rsa-{rsa_key_size}"
+    elif leaf_key_algorithm == "ecdsa":
+        if ec_curve not in EC_CURVES:
+            raise ValueError(f"ECDSA curve must be one of {tuple(EC_CURVES)}")
+        return f"ecdsa-{ec_curve}"
+    elif leaf_key_algorithm == "ml-dsa-87":
+        return "ml-dsa-87"
+    else:
+        raise ValueError(f"Unsupported key algorithm: {leaf_key_algorithm}")
+
+
+def broker_certificate_files(
+    directory: Path,
+    leaf_key_algorithm: LeafKeyAlgorithm,
+    rsa_key_size: int = 2048,
+    ec_curve: str = "secp256r1",
+) -> CertificateFiles:
+    """Return the flat paths for one broker key parameter set."""
+    name = f"broker-{_key_parameter_name(leaf_key_algorithm, rsa_key_size, ec_curve)}"
+    return CertificateFiles(
+        directory / f"ca-{name}.crt",
+        directory / f"ca-{name}.key",
+        directory / f"{name}.crt",
+        directory / f"{name}.key",
+    )
+
+
 def ensure_broker_pki(
     directory: Path,
     ca_key_options: CAKeyOptions | None = None,
@@ -369,14 +409,22 @@ def ensure_broker_pki(
     server_name: str | None = None,
 ) -> CertificateFiles:
     """Create or reuse the broker CA and localhost server certificate."""
-    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
-        directory, "Demo MQTT Broker Root CA", ca_key_options or CAKeyOptions()
+    files = broker_certificate_files(
+        directory, leaf_key_algorithm, leaf_rsa_key_size, leaf_ec_curve
     )
-    cert_path = directory / "broker.crt"
-    key_path = directory / "broker.key"
+    if not files.ca_certificate.exists() and not files.ca_key.exists() and (
+        files.certificate.exists() or files.key.exists()
+    ):
+        raise FileNotFoundError(
+            f"Broker CA files are missing for existing identity {files.certificate}"
+        )
+    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
+        directory, "MQTTS Demo Broker Root CA", ca_key_options or CAKeyOptions(),
+        files.ca_certificate.stem, previous_common_name="Demo MQTT Broker Root CA",
+    )
     _create_leaf(
-        cert_path,
-        key_path,
+        files.certificate,
+        files.key,
         "localhost",
         ca_certificate,
         ca_key,
@@ -386,7 +434,9 @@ def ensure_broker_pki(
         ec_curve=leaf_ec_curve,
         server_name=server_name,
     )
-    return CertificateFiles(ca_cert_path, ca_key_path, cert_path, key_path)
+    if not verify_certificate_chain(files.certificate, files.ca_certificate):
+        raise ValueError(f"Broker certificate {files.certificate} is not valid for {files.ca_certificate}")
+    return CertificateFiles(ca_cert_path, ca_key_path, files.certificate, files.key)
 
 
 def ensure_broker_pki_set(
@@ -415,7 +465,7 @@ def ensure_broker_pki_set(
         else:
             raise ValueError(f"Unsupported broker TLS profile: {profile}")
         identities[profile] = ensure_broker_pki(
-            directory / profile.value,
+            directory,
             options,
             algorithm,
             leaf_rsa_key_size=rsa_key_size,
@@ -423,6 +473,24 @@ def ensure_broker_pki_set(
             server_name=BROKER_SNI_NAMES[profile],
         )
     return identities
+
+
+def device_certificate_files(
+    directory: Path,
+    identity: str,
+    leaf_key_algorithm: LeafKeyAlgorithm = "rsa",
+    rsa_key_size: int = 2048,
+    ec_curve: str = "secp256r1",
+) -> CertificateFiles:
+    """Return paths for a profile CA and an identity's client certificate."""
+    validate_identity(identity)
+    parameter = _key_parameter_name(leaf_key_algorithm, rsa_key_size, ec_curve)
+    ca_name = f"ca-client-{parameter}"
+    leaf_name = f"client-{identity}-{parameter}"
+    return CertificateFiles(
+        directory / f"{ca_name}.crt", directory / f"{ca_name}.key",
+        directory / f"{leaf_name}.crt", directory / f"{leaf_name}.key",
+    )
 
 
 def ensure_device_certificate(
@@ -435,15 +503,24 @@ def ensure_device_certificate(
     leaf_ec_curve: str = "secp256r1",
 ) -> CertificateFiles:
     """Create or reuse the device CA and the requested device certificate."""
-    validate_identity(identity)
-    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
-        directory, "Demo MQTT Device Root CA", ca_key_options or CAKeyOptions()
+    files = device_certificate_files(
+        directory, identity, leaf_key_algorithm, leaf_rsa_key_size, leaf_ec_curve
     )
-    cert_path = directory / f"{identity}.crt"
-    key_path = directory / f"{identity}.key"
+    if not files.ca_certificate.exists() and not files.ca_key.exists() and directory.is_dir():
+        suffix = files.certificate.name[len(f"client-{identity}"):]
+        if any(
+            path.is_file() and path.name.startswith("client-")
+            and path.name.endswith((suffix, suffix[:-4] + ".key"))
+            for path in directory.iterdir()
+        ):
+            raise FileNotFoundError(f"Device CA files are missing for profile {suffix[1:-4]}")
+    ca_cert_path, ca_key_path, ca_certificate, ca_key = _create_ca(
+        directory, "MQTTS Demo Client Root CA", ca_key_options or CAKeyOptions(),
+        files.ca_certificate.stem, previous_common_name="Demo MQTT Device Root CA",
+    )
     _create_leaf(
-        cert_path,
-        key_path,
+        files.certificate,
+        files.key,
         identity,
         ca_certificate,
         ca_key,
@@ -452,7 +529,9 @@ def ensure_device_certificate(
         rsa_key_size=leaf_rsa_key_size,
         ec_curve=leaf_ec_curve,
     )
-    return CertificateFiles(ca_cert_path, ca_key_path, cert_path, key_path)
+    if not verify_certificate_chain(files.certificate, files.ca_certificate):
+        raise ValueError(f"Device certificate {files.certificate} is not valid for {files.ca_certificate}")
+    return CertificateFiles(ca_cert_path, ca_key_path, files.certificate, files.key)
 
 
 def load_certificate(path: Path) -> x509.Certificate:
@@ -533,11 +612,14 @@ def create_client_ssl_context(
     files: CertificateFiles,
     broker_ca: Path,
     tls_profile: TLSProfile | str = TLSProfile.DEFAULT,
+    tls_version: str | None = None,
 ) -> ssl.SSLContext:
     """Create a TLS client context trusting the broker CA and presenting device credentials."""
     if not broker_ca.is_file():
         raise FileNotFoundError(f"Broker CA certificate not found: {broker_ca}")
     context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(broker_ca))
-    configure_tls_context(context, tls_profile)
+    configure_tls_context(context, tls_profile, tls_version)
+    if tls_version is None and TLSProfile(tls_profile) is not TLSProfile.PQC:
+        context.maximum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(str(files.certificate), str(files.key))
     return context

@@ -4,8 +4,9 @@
 
 import argparse
 
-from mqtt_demo.pki import CAKeyOptions, EC_CURVES, RSA_KEY_SIZES
-from mqtt_demo.tls import TLSProfile
+from mqtts_demo_helper.pki import CAKeyOptions, EC_CURVES, RSA_KEY_SIZES
+from mqtts_demo_helper.profiles import BrokerProfile, parse_broker_profile
+from mqtts_demo_helper.tls import TLSProfile
 
 
 def add_ca_key_arguments(parser: argparse.ArgumentParser) -> None:
@@ -15,6 +16,11 @@ def add_ca_key_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ca-curve", choices=tuple(EC_CURVES), help="ECDSA CA curve (default: secp256r1)")
 
 
+def add_debug_argument(parser: argparse.ArgumentParser) -> None:
+    """Enable diagnostic logging for a command."""
+    parser.add_argument("-D", "--debug", action="store_true", help="Show debug messages")
+
+
 def add_tls_profile_argument(
     parser: argparse.ArgumentParser,
     default: str = "rsa",
@@ -22,10 +28,18 @@ def add_tls_profile_argument(
     """Add the TLS profile selection to a command-line parser."""
     parser.add_argument(
         "--tls-profile",
-        choices=(TLSProfile.RSA.value, TLSProfile.ECDSA.value, TLSProfile.PQC.value),
+        type=parse_broker_profile,
         default=default,
-        help="TLS identity algorithm: RSA, ECDSA, or ML-DSA-87 (PQC)",
+        metavar="ALGO[-SIZE_OR_CURVE][:TLSVERSION][:PORT]",
+        help="TLS profile, including optional version and port",
     )
+
+
+def parse_device_profile(value: str) -> BrokerProfile:
+    """Parse a device identity without broker-only version and port suffixes."""
+    if ":" in value:
+        raise argparse.ArgumentTypeError("Device profiles cannot include TLS version or port")
+    return parse_broker_profile(value)
 
 
 def ca_key_options_from_args(args: argparse.Namespace) -> CAKeyOptions:
@@ -35,4 +49,4 @@ def ca_key_options_from_args(args: argparse.Namespace) -> CAKeyOptions:
 
 def tls_profile_from_args(args: argparse.Namespace) -> TLSProfile:
     """Convert the parsed TLS profile to its enum value."""
-    return TLSProfile(args.tls_profile)
+    return args.tls_profile.profile

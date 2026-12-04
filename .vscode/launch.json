@@ -5,18 +5,18 @@
             "name": "MQTT Broker (RSA, TLS 1.2)",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/demo_mqtt_broker.py",
+            "program": "${workspaceFolder}/mqtts_demo_broker.py",
             "args": [
                 "--mode",
                 "generic",
                 "--client-ca",
                 "${workspaceFolder}/client-ca",
                 "--tls-profile",
-                "rsa"
+                "rsa:1.2"
             ],
             "cwd": "${workspaceFolder}",
             "env": {
-                "OPENSSL_CONF": "${workspaceFolder}/mqtt_demo/openssl-classical.cnf",
+                "OPENSSL_CONF": "${workspaceFolder}/src/mqtts_demo_helper/openssl-classical.cnf",
                 "MQTT_DEMO_TLS_PROFILE": "rsa"
             },
             "console": "integratedTerminal",
@@ -26,18 +26,18 @@
             "name": "MQTT Broker (ECDSA, TLS 1.2)",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/demo_mqtt_broker.py",
+            "program": "${workspaceFolder}/mqtts_demo_broker.py",
             "args": [
                 "--mode",
                 "generic",
                 "--client-ca",
                 "${workspaceFolder}/client-ca",
                 "--tls-profile",
-                "ecdsa"
+                "ecdsa:1.2:18883"
             ],
             "cwd": "${workspaceFolder}",
             "env": {
-                "OPENSSL_CONF": "${workspaceFolder}/mqtt_demo/openssl-classical.cnf",
+                "OPENSSL_CONF": "${workspaceFolder}/src/mqtts_demo_helper/openssl-classical.cnf",
                 "MQTT_DEMO_TLS_PROFILE": "ecdsa"
             },
             "console": "integratedTerminal",
@@ -47,7 +47,7 @@
             "name": "MQTT Broker (ML-DSA-87 + MLKEM768)",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/demo_mqtt_broker.py",
+            "program": "${workspaceFolder}/mqtts_demo_broker.py",
             "args": [
                 "--mode",
                 "generic",
@@ -58,7 +58,7 @@
             ],
             "cwd": "${workspaceFolder}",
             "env": {
-                "OPENSSL_CONF": "${workspaceFolder}/mqtt_demo/openssl-pqc.cnf",
+                "OPENSSL_CONF": "${workspaceFolder}/src/mqtts_demo_helper/openssl-pqc.cnf",
                 "MQTT_DEMO_TLS_PROFILE": "pqc"
             },
             "console": "integratedTerminal",
@@ -81,7 +81,7 @@
             ],
             "cwd": "${workspaceFolder}",
             "env": {
-                "OPENSSL_CONF": "${workspaceFolder}/mqtt_demo/openssl-classical.cnf",
+                "OPENSSL_CONF": "${workspaceFolder}/src/mqtts_demo_helper/openssl-classical.cnf",
                 "MQTT_DEMO_TLS_PROFILE": "rsa"
             },
             "console": "integratedTerminal",

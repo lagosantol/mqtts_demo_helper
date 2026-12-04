@@ -4,7 +4,7 @@
 
 import re
 
-from mqtt_demo.models import Mode, TopicPair
+from mqtts_demo_helper.models import Mode, TopicPair
 
 _IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
